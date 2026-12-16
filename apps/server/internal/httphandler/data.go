@@ -28,8 +28,8 @@ func (h *Handlers) DataHandler(w http.ResponseWriter, r *http.Request) {
 	if idx := strings.LastIndex(host, ":"); idx != -1 {
 		host = host[:idx]
 	}
-	subdomain := strings.TrimSuffix(host, "."+h.svc.Cfg.Domain)
-	if subdomain == "" || subdomain == host {
+	subdomain, ok := h.svc.Proxy.SubdomainFromHost(host)
+	if !ok {
 		jsonErr(w, 400, "Cannot determine deployment from hostname")
 		return
 	}

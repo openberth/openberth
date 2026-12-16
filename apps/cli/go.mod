@@ -2,6 +2,8 @@ module github.com/AmirSoleimani/openberth/apps/cli
 
 go 1.25.0
 
+toolchain go1.26.12
+
 require github.com/fsnotify/fsnotify v1.9.0
 
 require (

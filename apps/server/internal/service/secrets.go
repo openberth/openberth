@@ -81,6 +81,15 @@ func (svc *Service) SecretSet(user *store.User, name, value, description string,
 		return nil, ErrInternal("Failed to store secret: " + err.Error())
 	}
 
+	// A non-admin can create a global name before an admin uses it. Once an
+	// admin writes the value, ownership moves to the admin so the original
+	// creator can no longer replace (or delete) an admin-provided value.
+	if isUpdate && global && IsAdmin(user) && (existing.CreatedBy == nil || *existing.CreatedBy != user.ID) {
+		if err := svc.Store.SetGlobalSecretCreator(name, user.ID); err != nil {
+			log.Printf("[secrets] Failed to transfer ownership of global %q: %v", name, err)
+		}
+	}
+
 	result := &SecretSetResult{
 		Name:    name,
 		Created: !isUpdate,

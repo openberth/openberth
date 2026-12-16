@@ -6,7 +6,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/rs/xid"
@@ -14,6 +13,7 @@ import (
 	"github.com/AmirSoleimani/openberth/apps/server/internal/runtime"
 	"github.com/AmirSoleimani/openberth/apps/server/internal/framework"
 	"github.com/AmirSoleimani/openberth/apps/server/internal/proxy"
+	"github.com/AmirSoleimani/openberth/apps/server/internal/safefs"
 	"github.com/AmirSoleimani/openberth/apps/server/internal/store"
 )
 
@@ -47,12 +47,34 @@ func (svc *Service) checkDeployLimit(userID string, max int) error {
 }
 
 // pathTraversalGuard checks that all file paths are safe relative to baseDir.
+// Absolute-looking paths ("/src/a.js") are accepted and treated as relative
+// to baseDir, as they always have been; ".." escapes are rejected.
 func pathTraversalGuard(baseDir string, files map[string]string) error {
 	for relPath := range files {
-		clean := filepath.Clean(relPath)
-		fullPath := filepath.Join(baseDir, clean)
-		if !strings.HasPrefix(fullPath, baseDir+string(filepath.Separator)) && fullPath != baseDir {
+		if _, ok := safefs.LocalPath(relPath); !ok {
 			return ErrBadRequest(fmt.Sprintf("Invalid file path: %s", relPath))
+		}
+	}
+	return nil
+}
+
+// writeCodeFiles writes files into codeDir through os.Root so that a symlink
+// planted in the directory (sandbox code dirs are writable by the sandbox
+// container) can never redirect a write outside codeDir. Paths must already
+// have passed pathTraversalGuard.
+func writeCodeFiles(codeDir string, files map[string]string) error {
+	root, err := os.OpenRoot(codeDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for relPath, content := range files {
+		rel, ok := safefs.LocalPath(relPath)
+		if !ok {
+			return fmt.Errorf("invalid file path: %s", relPath)
+		}
+		if err := safefs.WriteFile(root, rel, []byte(content), 0644); err != nil {
+			return fmt.Errorf("%s: %w", relPath, err)
 		}
 	}
 	return nil
@@ -89,14 +111,9 @@ func (svc *Service) prepareDeployDir(id string, files map[string]string) (string
 		return "", err
 	}
 
-	for relPath, content := range files {
-		clean := filepath.Clean(relPath)
-		fullPath := filepath.Join(codeDir, clean)
-		os.MkdirAll(filepath.Dir(fullPath), 0755)
-		if err := os.WriteFile(fullPath, []byte(content), 0644); err != nil {
-			os.RemoveAll(codeDir)
-			return "", ErrInternal("Failed to write file: " + err.Error())
-		}
+	if err := writeCodeFiles(codeDir, files); err != nil {
+		os.RemoveAll(codeDir)
+		return "", ErrInternal("Failed to write file: " + err.Error())
 	}
 	return codeDir, nil
 }

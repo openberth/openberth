@@ -14,6 +14,9 @@ func ComputeAccessControl(mode, username, password, apiKey, users string) (acces
 		if username == "" || password == "" {
 			return "", "", "", "", ErrBadRequest("Username and password required for basic_auth mode.")
 		}
+		if !proxy.ValidBasicAuthUsername(username) {
+			return "", "", "", "", ErrBadRequest("Invalid username: use up to 128 characters without spaces, quotes, backslashes, braces, ':' or control characters.")
+		}
 		hash, e := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 		if e != nil {
 			return "", "", "", "", ErrInternal("Failed to hash password.")
@@ -24,6 +27,9 @@ func ComputeAccessControl(mode, username, password, apiKey, users string) (acces
 		key := apiKey
 		if key == "" {
 			key = "sk_" + RandomHex(24)
+		}
+		if !proxy.ValidAPIKey(key) {
+			return "", "", "", "", ErrBadRequest("Invalid API key: use up to 512 characters without spaces, quotes, backslashes, braces, '*' or control characters (or omit it to have one generated).")
 		}
 		accessHash = key
 		resultKey = key

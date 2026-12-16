@@ -38,6 +38,9 @@ jobs:
       - name: Vet
         run: cd ${{ matrix.module }} && go vet ./...
 
+      - name: Test
+        run: cd ${{ matrix.module }} && go test ./...
+
   gallery:
     name: Gallery
     runs-on: ubuntu-latest

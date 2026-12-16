@@ -2,7 +2,6 @@ package framework
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -201,7 +200,7 @@ func isPythonProject(dir string) bool {
 		"setup.py", "setup.cfg", "app.py", "main.py", "manage.py",
 	}
 	for _, f := range markers {
-		if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
+		if projectFileExists(dir, f) {
 			return true
 		}
 	}
@@ -210,7 +209,7 @@ func isPythonProject(dir string) bool {
 
 func parsePythonVersion(dir string) string {
 	// 1. .python-version (pyenv)
-	if data, err := os.ReadFile(filepath.Join(dir, ".python-version")); err == nil {
+	if data, err := readProjectFile(dir, ".python-version"); err == nil {
 		ver := strings.TrimSpace(string(data))
 		re := regexp.MustCompile(`^(\d+\.\d+)`)
 		if m := re.FindStringSubmatch(ver); len(m) >= 2 {
@@ -219,7 +218,7 @@ func parsePythonVersion(dir string) string {
 	}
 
 	// 2. pyproject.toml requires-python
-	if data, err := os.ReadFile(filepath.Join(dir, "pyproject.toml")); err == nil {
+	if data, err := readProjectFile(dir, "pyproject.toml"); err == nil {
 		re := regexp.MustCompile(`requires-python\s*=\s*"[><=]*\s*(\d+\.\d+)`)
 		if m := re.FindStringSubmatch(string(data)); len(m) >= 2 {
 			return m[1]
@@ -227,7 +226,7 @@ func parsePythonVersion(dir string) string {
 	}
 
 	// 3. runtime.txt (Heroku convention)
-	if data, err := os.ReadFile(filepath.Join(dir, "runtime.txt")); err == nil {
+	if data, err := readProjectFile(dir, "runtime.txt"); err == nil {
 		re := regexp.MustCompile(`python-(\d+\.\d+)`)
 		if m := re.FindStringSubmatch(string(data)); len(m) >= 2 {
 			return m[1]
@@ -241,19 +240,19 @@ func detectPythonFramework(dir string) (framework string, startCmd string, devCm
 	env = map[string]string{"PYTHONUNBUFFERED": "1"}
 
 	reqs := ""
-	if data, err := os.ReadFile(filepath.Join(dir, "requirements.txt")); err == nil {
+	if data, err := readProjectFile(dir, "requirements.txt"); err == nil {
 		reqs = strings.ToLower(string(data))
 	}
 
 	pyproject := ""
-	if data, err := os.ReadFile(filepath.Join(dir, "pyproject.toml")); err == nil {
+	if data, err := readProjectFile(dir, "pyproject.toml"); err == nil {
 		pyproject = strings.ToLower(string(data))
 	}
 
 	allDeps := reqs + "\n" + pyproject
 
 	// Django
-	if _, err := os.Stat(filepath.Join(dir, "manage.py")); err == nil {
+	if projectFileExists(dir, "manage.py") {
 		wsgiModule := findDjangoWSGI(dir)
 		if wsgiModule != "" {
 			return "django",
@@ -286,10 +285,10 @@ func detectPythonFramework(dir string) (framework string, startCmd string, devCm
 	}
 
 	// Generic Python
-	if _, err := os.Stat(filepath.Join(dir, "app.py")); err == nil {
+	if projectFileExists(dir, "app.py") {
 		return "python", "python app.py", "python app.py", env
 	}
-	if _, err := os.Stat(filepath.Join(dir, "main.py")); err == nil {
+	if projectFileExists(dir, "main.py") {
 		return "python", "python main.py", "python main.py", env
 	}
 
@@ -297,13 +296,9 @@ func detectPythonFramework(dir string) (framework string, startCmd string, devCm
 }
 
 func findDjangoWSGI(dir string) string {
-	entries, _ := os.ReadDir(dir)
-	for _, e := range entries {
-		if e.IsDir() {
-			wsgi := filepath.Join(dir, e.Name(), "wsgi.py")
-			if _, err := os.Stat(wsgi); err == nil {
-				return e.Name()
-			}
+	for _, name := range projectSubdirs(dir) {
+		if projectFileExists(dir, filepath.Join(name, "wsgi.py")) {
+			return name
 		}
 	}
 	return ""
@@ -311,7 +306,7 @@ func findDjangoWSGI(dir string) string {
 
 func findPythonAppFile(dir string, _ []string) string {
 	for _, name := range []string{"app", "main", "server"} {
-		if _, err := os.Stat(filepath.Join(dir, name+".py")); err == nil {
+		if projectFileExists(dir, name+".py") {
 			return name
 		}
 	}

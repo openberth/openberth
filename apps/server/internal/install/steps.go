@@ -69,7 +69,7 @@ func checkRoot(ctx *Ctx) error {
 }
 
 func installPackages(ctx *Ctx) error {
-	_, err := ctx.Cmd("DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq ca-certificates curl gnupg jq sqlite3 dnsutils >/dev/null 2>&1")
+	_, err := ctx.Cmd("DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y -qq ca-certificates curl gnupg jq sqlite3 dnsutils bzip2 >/dev/null 2>&1")
 	if err != nil {
 		return fmt.Errorf("apt-get install: %w", err)
 	}
@@ -103,7 +103,7 @@ func installCaddy(ctx *Ctx) error {
 }
 
 func createDirectories(ctx *Ctx) error {
-	if _, err := ctx.Cmd(fmt.Sprintf("mkdir -p %s/{deploys,uploads,persist} /etc/caddy/sites", dataDir)); err != nil {
+	if _, err := ctx.Cmd(fmt.Sprintf("mkdir -p %s/{deploys,uploads,persist,datastore} /etc/caddy/sites && chmod 700 %s/datastore", dataDir, dataDir)); err != nil {
 		return fmt.Errorf("mkdir: %w", err)
 	}
 	ctx.Done("Data directories created")
@@ -119,7 +119,9 @@ func writeConfig(ctx *Ctx) error {
 		tmpl = configJSONCloudflareTemplate
 	}
 	content := fmt.Sprintf(tmpl, cfg.Domain, cfg.DefaultTTL, cfg.MaxDeploys, cfg.WebDisabled, cfg.FlatURLs)
-	if err := ctx.Write(dataDir+"/config.json", content, 0644); err != nil {
+	// config.json holds the master key that decrypts every stored secret:
+	// readable by root only.
+	if err := ctx.Write(dataDir+"/config.json", content, 0600); err != nil {
 		return fmt.Errorf("write config: %w", err)
 	}
 	ctx.Done("Configuration written")
@@ -133,7 +135,7 @@ func initDatabase(ctx *Ctx) error {
 	sql := fmt.Sprintf(dbInitSQLTemplate, cfg.MaxDeploys, cfg.DefaultTTL, adminID, cfg.AdminKey, passwordHash, cfg.DefaultTTL)
 
 	escaped := strings.ReplaceAll(sql, "'", "'\\''")
-	cmd := fmt.Sprintf("sqlite3 %s/openberth.db '%s'", dataDir, escaped)
+	cmd := fmt.Sprintf("sqlite3 %s/openberth.db '%s' && chmod 600 %s/openberth.db", dataDir, escaped, dataDir)
 	if _, err := ctx.Cmd(cmd); err != nil {
 		return fmt.Errorf("init database: %w", err)
 	}

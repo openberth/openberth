@@ -3,8 +3,6 @@ package framework
 import (
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -14,7 +12,6 @@ type NodeProvider struct{}
 func (p *NodeProvider) Language() string { return "node" }
 
 func (p *NodeProvider) Detect(projectDir string) *FrameworkInfo {
-	pkgPath := filepath.Join(projectDir, "package.json")
 	var pkg struct {
 		Dependencies    map[string]string `json:"dependencies"`
 		DevDependencies map[string]string `json:"devDependencies"`
@@ -24,7 +21,7 @@ func (p *NodeProvider) Detect(projectDir string) *FrameworkInfo {
 		} `json:"engines"`
 	}
 
-	data, err := os.ReadFile(pkgPath)
+	data, err := readProjectFile(projectDir, "package.json")
 	if err != nil {
 		return nil
 	}
@@ -301,7 +298,7 @@ func (p *NodeProvider) StaticOnly() bool { return false }
 // nextOutputMode returns the Next.js output mode: "standalone", "export", or "" (default).
 func nextOutputMode(projectDir string) string {
 	for _, name := range []string{"next.config.js", "next.config.mjs", "next.config.ts"} {
-		data, err := os.ReadFile(filepath.Join(projectDir, name))
+		data, err := readProjectFile(projectDir, name)
 		if err != nil {
 			continue
 		}
@@ -317,7 +314,7 @@ func nextOutputMode(projectDir string) string {
 
 func parseNodeVersion(dir string, enginesNode string) string {
 	// 1. .nvmrc
-	if data, err := os.ReadFile(filepath.Join(dir, ".nvmrc")); err == nil {
+	if data, err := readProjectFile(dir, ".nvmrc"); err == nil {
 		ver := strings.TrimSpace(string(data))
 		ver = strings.TrimPrefix(ver, "v")
 		re := regexp.MustCompile(`^(\d+)`)
@@ -327,7 +324,7 @@ func parseNodeVersion(dir string, enginesNode string) string {
 	}
 
 	// 2. .node-version
-	if data, err := os.ReadFile(filepath.Join(dir, ".node-version")); err == nil {
+	if data, err := readProjectFile(dir, ".node-version"); err == nil {
 		ver := strings.TrimSpace(string(data))
 		ver = strings.TrimPrefix(ver, "v")
 		re := regexp.MustCompile(`^(\d+)`)

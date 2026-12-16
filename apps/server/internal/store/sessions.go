@@ -12,7 +12,7 @@ type Session struct {
 func (s *Store) CreateSession(token, userID, expiresAt string) error {
 	_, err := s.db.Exec(
 		"INSERT INTO sessions (token, token_hash, user_id, expires_at) VALUES (?, ?, ?, ?)",
-		token, s.hashToken(token), userID, expiresAt,
+		hashedTokenKey(s.hashToken(token)), s.hashToken(token), userID, expiresAt,
 	)
 	return err
 }
@@ -56,6 +56,13 @@ func (s *Store) GetUserBySession(token string) (*User, error) {
 func (s *Store) DeleteSession(token string) error {
 	hash := s.hashToken(token)
 	_, err := s.db.Exec("DELETE FROM sessions WHERE token_hash = ? OR token = ?", hash, token)
+	return err
+}
+
+// DeleteUserSessionsExcept removes every session of userID except the one
+// identified by keepToken (pass "" to remove all).
+func (s *Store) DeleteUserSessionsExcept(userID, keepToken string) error {
+	_, err := s.db.Exec("DELETE FROM sessions WHERE user_id = ? AND COALESCE(token_hash,'') != ?", userID, s.hashToken(keepToken))
 	return err
 }
 

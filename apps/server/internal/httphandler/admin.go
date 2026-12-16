@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/AmirSoleimani/openberth/apps/server/internal/safefs"
 	"github.com/AmirSoleimani/openberth/apps/server/internal/service"
 	"github.com/AmirSoleimani/openberth/apps/server/internal/store"
 )
@@ -36,6 +38,13 @@ var allowedSettings = map[string]bool{
 	// config-file defaults (containerDefaults.memory / .cpus).
 	"container.default_memory": true,
 	"container.default_cpus":   true,
+	// Optional ceilings for per-deploy overrides requested by non-admins
+	// (empty = no ceiling).
+	"container.max_memory": true,
+	"container.max_cpus":   true,
+	// "true" = SSO may only link an existing account through an email the
+	// IdP marks verified (default: compatible linking, see resolveOIDCUser).
+	"oidc.strict_linking": true,
 }
 
 // ── Admin: Users ───────────────────────────────────────────────────
@@ -193,6 +202,8 @@ func (h *Handlers) AdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.svc.Store.UpdateUserPassword(target.ID, string(hash))
+		// An admin password reset signs the user out everywhere.
+		h.svc.Store.DeleteUserSessions(target.ID)
 	}
 
 	if body.MaxDeployments != nil {
@@ -204,6 +215,73 @@ func (h *Handlers) AdminUpdateUser(w http.ResponseWriter, r *http.Request) {
 	}
 
 	jsonResp(w, 200, map[string]string{"message": "User updated.", "name": name})
+}
+
+// ── Admin: Reset SSO link ───────────────────────────────────────
+
+// AdminResetSSOLink clears a user's binding to an IdP identity, so their
+// next SSO login links afresh (e.g. after the IdP account was re-created
+// with a new subject).
+func (h *Handlers) AdminResetSSOLink(w http.ResponseWriter, r *http.Request) {
+	adminUser := h.requireAdmin(w, r)
+	if adminUser == nil {
+		return
+	}
+	name := r.PathValue("name")
+	target, _ := h.svc.Store.GetUserByName(name)
+	if target == nil {
+		jsonErr(w, 404, "User not found.")
+		return
+	}
+	if err := h.svc.Store.SetOIDCBinding(target.ID, "", ""); err != nil {
+		jsonErr(w, 500, "Failed to reset SSO link.")
+		return
+	}
+	log.Printf("[admin] '%s' reset the SSO link of '%s'", adminUser.Name, target.Name)
+	jsonResp(w, 200, map[string]string{"message": "SSO link reset.", "name": target.Name})
+}
+
+// AdminSetSSOLink binds a user to a specific IdP identity, so that identity
+// logs in as this user even where automatic linking refuses (for example an
+// IdP account without an email claim for the local admin). The issuer
+// defaults to the configured oidc.issuer; the subject is the IdP's "sub"
+// (logged by the refused login).
+func (h *Handlers) AdminSetSSOLink(w http.ResponseWriter, r *http.Request) {
+	adminUser := h.requireAdmin(w, r)
+	if adminUser == nil {
+		return
+	}
+	var body struct {
+		Issuer  string `json:"issuer"`
+		Subject string `json:"subject"`
+	}
+	if err := decodeJSONBody(r, &body); err != nil || strings.TrimSpace(body.Subject) == "" {
+		jsonErr(w, 400, "Provide {\"subject\": \"<IdP sub>\"} (and optionally \"issuer\").")
+		return
+	}
+	if body.Issuer == "" {
+		body.Issuer, _ = h.svc.Store.GetSetting("oidc.issuer")
+	}
+	if body.Issuer == "" {
+		jsonErr(w, 400, "No issuer given and no OIDC issuer configured.")
+		return
+	}
+	name := r.PathValue("name")
+	target, _ := h.svc.Store.GetUserByName(name)
+	if target == nil {
+		jsonErr(w, 404, "User not found.")
+		return
+	}
+	if other, _ := h.svc.Store.GetUserByOIDC(body.Issuer, body.Subject); other != nil && other.ID != target.ID {
+		jsonErr(w, 409, fmt.Sprintf("That identity is already linked to user '%s'.", other.Name))
+		return
+	}
+	if err := h.svc.Store.SetOIDCBinding(target.ID, body.Issuer, body.Subject); err != nil {
+		jsonErr(w, 500, "Failed to set SSO link.")
+		return
+	}
+	log.Printf("[admin] '%s' linked '%s' to SSO identity issuer=%q subject=%q", adminUser.Name, target.Name, body.Issuer, body.Subject)
+	jsonResp(w, 200, map[string]string{"message": "SSO link set.", "name": target.Name})
 }
 
 // ── Admin: Rotate User API Key ──────────────────────────────────
@@ -345,6 +423,9 @@ func (h *Handlers) AdminBackup(w http.ResponseWriter, r *http.Request) {
 	// Add persist/ tree
 	addDirToTar(tw, filepath.Join(dataDir, "persist"), "persist")
 
+	// Add datastore/ tree (/_data document stores)
+	addDirToTar(tw, filepath.Join(dataDir, "datastore"), "datastore")
+
 	log.Printf("[backup] Encrypted backup streamed to admin user %s", user.Name)
 }
 
@@ -371,28 +452,40 @@ func addFileToTar(tw *tar.Writer, srcPath, tarPath string) {
 }
 
 // addDirToTar recursively adds a directory tree to a tar archive.
+//
+// deploys/, persist/ and datastore/ contain trees that tenant code can write
+// to (sandbox source, /data), so only directories and regular files are
+// archived, every open goes through os.Root, and symlinks / FIFOs / sockets
+// are skipped (restore never recreated symlinks anyway). A planted FIFO can
+// no longer hang the backup and a planted symlink can no longer pull host
+// files into it.
 func addDirToTar(tw *tar.Writer, srcDir, tarPrefix string) {
-	filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-		rel, err := filepath.Rel(srcDir, path)
-		if err != nil || rel == "." {
-			return nil
-		}
+	safefs.Walk(srcDir, func(rel string, d fs.DirEntry, root *os.Root) error {
 		tarPath := filepath.Join(tarPrefix, rel)
 
-		if info.IsDir() {
+		if d.IsDir() {
+			info, err := d.Info()
+			if err != nil {
+				return nil
+			}
 			header := &tar.Header{
 				Name:     tarPath + "/",
 				Typeflag: tar.TypeDir,
-				Mode:     int64(info.Mode()),
+				Mode:     int64(info.Mode().Perm()),
 				ModTime:  info.ModTime(),
 			}
 			tw.WriteHeader(header)
 			return nil
 		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
 
+		f, info, err := safefs.OpenRegular(root, rel)
+		if err != nil {
+			return nil
+		}
+		defer f.Close()
 		header, err := tar.FileInfoHeader(info, "")
 		if err != nil {
 			return nil
@@ -401,12 +494,7 @@ func addDirToTar(tw *tar.Writer, srcDir, tarPrefix string) {
 		if err := tw.WriteHeader(header); err != nil {
 			return nil
 		}
-		f, err := os.Open(path)
-		if err != nil {
-			return nil
-		}
-		defer f.Close()
-		io.Copy(tw, f)
+		safefs.CopyPadded(tw, f, header.Size)
 		return nil
 	})
 }

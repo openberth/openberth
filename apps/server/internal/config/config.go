@@ -78,6 +78,12 @@ type Config struct {
 	//   "shared-legacy" — single default bridge, old behavior. Deprecated.
 	NetworkIsolation string `json:"networkIsolation,omitempty"`
 
+	// RequireSecureIsolation makes the daemon refuse to start when the
+	// gVisor (runsc) runtime is not usable, instead of falling back to the
+	// default runc runtime. Off by default for compatibility with hosts where
+	// gVisor cannot run; recommended wherever untrusted users can deploy.
+	RequireSecureIsolation bool `json:"requireSecureIsolation,omitempty"`
+
 	// Derived paths
 	DeploysDir     string `json:"-"`
 	UploadsDir     string `json:"-"`
@@ -85,6 +91,7 @@ type Config struct {
 	CaddySitesDir  string `json:"-"`
 	BaseURL        string `json:"-"`
 	PersistDir     string `json:"-"`
+	DatastoreDir   string `json:"-"` // /_data document stores (daemon-only; not mounted into containers)
 	CaddyAccessLog string `json:"-"`
 }
 
@@ -110,6 +117,10 @@ func LoadConfig() (*Config, error) {
 	cfgPath := filepath.Join(dataDir, "config.json")
 	if data, err := os.ReadFile(cfgPath); err == nil {
 		json.Unmarshal(data, cfg)
+		// config.json holds the master key. Earlier installers wrote it
+		// world-readable, and os.WriteFile below never changes the mode of
+		// an existing file, so tighten it here on every start.
+		tightenFileMode(cfgPath)
 	}
 
 	// Hostnames are case-insensitive; normalize here so every subdomain
@@ -127,6 +138,7 @@ func LoadConfig() (*Config, error) {
 		cfg.BaseURL = "https://" + cfg.Domain
 	}
 	cfg.PersistDir = filepath.Join(dataDir, "persist")
+	cfg.DatastoreDir = filepath.Join(dataDir, "datastore")
 	cfg.CaddyAccessLog = "/var/log/caddy/access.json"
 
 	if cfg.ProxySiteConfigMode == 0 {
@@ -140,6 +152,7 @@ func LoadConfig() (*Config, error) {
 	for _, d := range []string{cfg.DeploysDir, cfg.UploadsDir, cfg.CaddySitesDir, cfg.PersistDir} {
 		os.MkdirAll(d, 0755)
 	}
+	os.MkdirAll(cfg.DatastoreDir, 0700)
 
 	// Auto-generate master key for secrets encryption if not set
 	if cfg.MasterKey == "" {
@@ -156,6 +169,23 @@ func LoadConfig() (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// tightenFileMode removes group/other permissions from path, if it exists
+// and has any. Used for files holding key material or credentials.
+func tightenFileMode(path string) {
+	if fi, err := os.Stat(path); err == nil && fi.Mode().Perm()&0o077 != 0 {
+		os.Chmod(path, fi.Mode().Perm()&0o700)
+	}
+}
+
+// TightenPrivateFiles makes the main database (and its WAL/SHM files)
+// readable by the daemon's user only. It holds API keys and is opened by
+// the daemon alone; earlier installers created it world-readable.
+func (c *Config) TightenPrivateFiles() {
+	for _, p := range []string{c.DBPath, c.DBPath + "-wal", c.DBPath + "-shm"} {
+		tightenFileMode(p)
+	}
 }
 
 // GetMasterKeyBytes decodes the hex-encoded master key into a 32-byte array.

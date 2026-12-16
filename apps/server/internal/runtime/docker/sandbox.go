@@ -33,8 +33,7 @@ func (d *Driver) StartSandbox(opts runtime.SandboxOpts) (*runtime.Result, error)
 
 	// Write the sandbox entrypoint script
 	entrypoint := p.SandboxEntrypoint(fwInfoFromSandboxOpts(opts), opts.Port)
-	entrypointPath := filepath.Join(opts.CodeDir, ".openberth-sandbox.sh")
-	if err := os.WriteFile(entrypointPath, []byte(entrypoint), 0755); err != nil {
+	if err := writeGeneratedScript(opts.CodeDir, ".openberth-sandbox.sh", entrypoint); err != nil {
 		return nil, fmt.Errorf("write sandbox entrypoint: %w", err)
 	}
 

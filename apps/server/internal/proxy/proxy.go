@@ -2,10 +2,13 @@ package proxy
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/AmirSoleimani/openberth/apps/server/internal/config"
 )
@@ -25,33 +28,87 @@ func NewProxyManager(cfg *config.Config) *ProxyManager {
 	return &ProxyManager{cfg: cfg}
 }
 
+// validSubdomain matches the subdomain format SanitizeName produces. Every
+// subdomain is interpolated into a site address, a forward_auth URI and a
+// file name, so anything else is refused outright.
+var validSubdomain = regexp.MustCompile(`^[a-z0-9-]{1,63}$`)
+
+// caddyToken returns s as a double-quoted Caddyfile token. It reports false
+// when s contains anything that is unsafe even inside quotes: control
+// characters (a newline would end the directive), whitespace, quotes,
+// backslashes, and braces (which enable {$ENV} substitution and runtime
+// placeholders).
+func caddyToken(s string) (string, bool) {
+	if s == "" {
+		return "", false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) || r == '"' || r == '\\' || r == '{' || r == '}' {
+			return "", false
+		}
+	}
+	return `"` + s + `"`, true
+}
+
+// ValidBasicAuthUsername reports whether s can be used as a basic-auth
+// username: a safe Caddyfile token, at most 128 bytes, and no ':' (RFC 7617).
+func ValidBasicAuthUsername(s string) bool {
+	_, ok := caddyToken(s)
+	return ok && len(s) <= 128 && !strings.Contains(s, ":")
+}
+
+// ValidAPIKey reports whether s can be used as a deployment access key: a
+// safe Caddyfile token, at most 512 bytes, and no '*' (Caddy's header
+// matcher treats it as a wildcard).
+func ValidAPIKey(s string) bool {
+	_, ok := caddyToken(s)
+	return ok && len(s) <= 512 && !strings.Contains(s, "*")
+}
+
+// buildAuthBlock renders the access-control directives that open the
+// site's route block (indented for that position). Values are quoted; a
+// stored value that cannot be rendered safely fails closed (every request
+// gets 503) instead of producing a broken or injectable config.
 func (p *ProxyManager) buildAuthBlock(ac *AccessControl) string {
 	if ac == nil {
 		return ""
 	}
+	failClosed := "        respond \"Access control misconfigured. Re-run protect for this deployment.\" 503\n"
 	switch ac.Mode {
 	case "basic_auth":
-		return fmt.Sprintf(`    basic_auth {
-        %s %s
-    }
-`, ac.Username, ac.Hash)
+		user, okU := caddyToken(ac.Username)
+		hash, okH := caddyToken(ac.Hash)
+		if !okU || !okH || strings.Contains(ac.Username, ":") {
+			log.Printf("[proxy] %s: stored basic_auth credentials are not renderable; denying all requests", ac.Subdomain)
+			return failClosed
+		}
+		return fmt.Sprintf(`        basic_auth {
+            %s %s
+        }
+`, user, hash)
 	case "api_key":
 		if ac.Hash == "" {
 			return "" // no key stored — skip protection to avoid malformed Caddy config
 		}
-		return fmt.Sprintf(`    @unauthorized {
-        not header X-Api-Key %s
-    }
-    respond @unauthorized "Unauthorized" 401
-`, ac.Hash)
+		key, ok := caddyToken(ac.Hash)
+		if !ok {
+			log.Printf("[proxy] %s: stored api key is not renderable; denying all requests", ac.Subdomain)
+			return failClosed
+		}
+		return fmt.Sprintf(`        @unauthorized not header X-Api-Key %s
+        respond @unauthorized "Unauthorized" 401
+`, key)
 	case "user":
+		if !validSubdomain.MatchString(ac.Subdomain) {
+			return failClosed
+		}
 		// copy_headers includes Set-Cookie so AuthCheck can issue the
 		// tenant-scoped SSO cookie on the first handoff (see
 		// httphandler.AuthCheck — C-1 fix).
-		return fmt.Sprintf(`    forward_auth localhost:%d {
-        uri /internal/auth-check?subdomain=%s
-        copy_headers X-OpenBerth-User Set-Cookie
-    }
+		return fmt.Sprintf(`        forward_auth localhost:%d {
+            uri /internal/auth-check?subdomain=%s
+            copy_headers X-OpenBerth-User Set-Cookie
+        }
 `, p.cfg.Port, ac.Subdomain)
 	}
 	return ""
@@ -84,6 +141,27 @@ func (p *ProxyManager) composeFQDN(subdomain string) string {
 	return subdomain + "-" + workspace + "." + apex
 }
 
+// SubdomainFromHost is the inverse of composeFQDN: it returns the deploy
+// subdomain that host (lower-case, without port) addresses on this install,
+// honoring the URL shape (nested or flat), or false if host is not a
+// deployment host.
+func (p *ProxyManager) SubdomainFromHost(host string) (string, bool) {
+	suffix := "." + p.cfg.Domain
+	if p.cfg.FlatURLs {
+		if dot := strings.Index(p.cfg.Domain, "."); dot >= 0 {
+			suffix = "-" + p.cfg.Domain[:dot] + "." + p.cfg.Domain[dot+1:]
+		}
+	}
+	if !strings.HasSuffix(host, suffix) {
+		return "", false
+	}
+	sub := strings.TrimSuffix(host, suffix)
+	if !validSubdomain.MatchString(sub) {
+		return "", false
+	}
+	return sub, true
+}
+
 // DeployURL returns the full scheme+host URL for a deploy, honoring
 // the install-time URL shape (FlatURLs) and the install-time scheme
 // (Insecure). Callers outside this package use this so there's one
@@ -96,7 +174,11 @@ func (p *ProxyManager) DeployURL(subdomain string) string {
 	return scheme + "://" + p.composeFQDN(subdomain)
 }
 
-func (p *ProxyManager) buildSiteConfig(fqdn, authBlock, subdomain string, hostPort int) string {
+// siteHeader renders the site address line plus the directives every
+// generated site shares: TLS mode and the access log. The log redacts the
+// X-Api-Key request header and the one-time SSO handoff token so neither
+// lands on disk; the JSON shape the bandwidth tracker reads is unchanged.
+func (p *ProxyManager) siteHeader(fqdn string) string {
 	siteAddr := fqdn
 	tlsDirective := ""
 	if p.cfg.Insecure {
@@ -104,35 +186,62 @@ func (p *ProxyManager) buildSiteConfig(fqdn, authBlock, subdomain string, hostPo
 	} else if p.cfg.CloudflareProxy {
 		tlsDirective = "    tls internal\n"
 	}
-	return fmt.Sprintf(`# Auto-generated by OpenBerth
-%s {
-%s%s    log {
+	return fmt.Sprintf(`%s {
+%s    log {
         output file %s {
             roll_size 50MiB
             roll_keep 3
             roll_keep_for 72h
         }
-        format json
+        format filter {
+            wrap json
+            fields {
+                request>headers>X-Api-Key delete
+                request>uri query {
+                    delete __berth_sso
+                }
+            }
+        }
     }
-    handle /_data/* {
-        reverse_proxy localhost:%d
-    }
-    handle {
-        reverse_proxy localhost:%d
-        encode gzip
-    }
-    header {
+`, siteAddr, tlsDirective, p.cfg.CaddyAccessLog)
+}
+
+// buildSiteConfig renders a deployment's site block.
+//
+// Everything that decides whether a request reaches the app sits inside one
+// route block, so it runs in the order written. (At the top level Caddy
+// sorts directives by its own order, which put `respond` after `handle` and
+// made the api_key check unreachable.) The route first drops any
+// client-supplied X-OpenBerth-User header — only forward_auth may set it —
+// then applies access control, then proxies.
+func (p *ProxyManager) buildSiteConfig(fqdn, authBlock, subdomain string, hostPort int) string {
+	return fmt.Sprintf(`# Auto-generated by OpenBerth
+%s    header {
         X-OpenBerth-Deploy %s
         -Server
         ?X-Content-Type-Options "nosniff"
         ?X-Frame-Options "SAMEORIGIN"
         ?Referrer-Policy "no-referrer"
     }
+    route {
+        request_header -X-OpenBerth-User
+%s        handle /_data/* {
+            reverse_proxy localhost:%d
+        }
+        handle {
+            reverse_proxy localhost:%d
+            encode gzip
+        }
+    }
 }
-`, siteAddr, tlsDirective, authBlock, p.cfg.CaddyAccessLog, p.cfg.Port, hostPort, subdomain)
+`, p.siteHeader(fqdn), subdomain, authBlock, p.cfg.Port, hostPort)
 }
 
 func (p *ProxyManager) AddRoute(subdomain string, hostPort int, ac *AccessControl) string {
+	if !validSubdomain.MatchString(subdomain) {
+		log.Printf("[proxy] refusing to write route for invalid subdomain %q", subdomain)
+		return ""
+	}
 	fqdn := p.composeFQDN(subdomain)
 	authBlock := p.buildAuthBlock(ac)
 	siteConfig := p.buildSiteConfig(fqdn, authBlock, subdomain, hostPort)
@@ -149,6 +258,10 @@ func (p *ProxyManager) AddRoute(subdomain string, hostPort int, ac *AccessContro
 }
 
 func (p *ProxyManager) AddRouteNoReload(subdomain string, hostPort int, ac *AccessControl) {
+	if !validSubdomain.MatchString(subdomain) {
+		log.Printf("[proxy] refusing to write route for invalid subdomain %q", subdomain)
+		return
+	}
 	fqdn := p.composeFQDN(subdomain)
 	authBlock := p.buildAuthBlock(ac)
 	siteConfig := p.buildSiteConfig(fqdn, authBlock, subdomain, hostPort)
@@ -158,6 +271,9 @@ func (p *ProxyManager) AddRouteNoReload(subdomain string, hostPort int, ac *Acce
 }
 
 func (p *ProxyManager) RemoveRoute(subdomain string) {
+	if !validSubdomain.MatchString(subdomain) {
+		return
+	}
 	filePath := filepath.Join(p.cfg.CaddySitesDir, subdomain+".caddy")
 	os.Remove(filePath)
 	p.reload()
@@ -184,32 +300,26 @@ func (p *ProxyManager) ListCaddyFiles() []string {
 }
 
 // BlockRouteNoReload overwrites a site's Caddy config to serve 503 (quota exceeded)
-// while keeping /_data/* functional. Does not trigger a Caddy reload.
-func (p *ProxyManager) BlockRouteNoReload(subdomain string) {
-	fqdn := p.composeFQDN(subdomain)
-	siteAddr := fqdn
-	tlsDirective := ""
-	if p.cfg.Insecure {
-		siteAddr = "http://" + fqdn
-	} else if p.cfg.CloudflareProxy {
-		tlsDirective = "    tls internal\n"
+// while keeping /_data/* functional. The deployment's access control stays in
+// force (ac may be nil for public deployments), so a protected deployment's
+// /_data store does not become public while blocked. Does not trigger a
+// Caddy reload.
+func (p *ProxyManager) BlockRouteNoReload(subdomain string, ac *AccessControl) {
+	if !validSubdomain.MatchString(subdomain) {
+		log.Printf("[proxy] refusing to write route for invalid subdomain %q", subdomain)
+		return
 	}
+	fqdn := p.composeFQDN(subdomain)
 	siteConfig := fmt.Sprintf(`# Auto-generated by OpenBerth (BLOCKED — bandwidth quota exceeded)
-%s {
-%s    log {
-        output file %s {
-            roll_size 50MiB
-            roll_keep 3
-            roll_keep_for 72h
+%s    route {
+        request_header -X-OpenBerth-User
+%s        handle /_data/* {
+            reverse_proxy localhost:%d
         }
-        format json
+        respond "Bandwidth quota exceeded" 503
     }
-    handle /_data/* {
-        reverse_proxy localhost:%d
-    }
-    respond "Bandwidth quota exceeded" 503
 }
-`, siteAddr, tlsDirective, p.cfg.CaddyAccessLog, p.cfg.Port)
+`, p.siteHeader(fqdn), p.buildAuthBlock(ac), p.cfg.Port)
 
 	filePath := filepath.Join(p.cfg.CaddySitesDir, subdomain+".caddy")
 	os.WriteFile(filePath, []byte(siteConfig), os.FileMode(p.cfg.ProxySiteConfigMode))
@@ -294,6 +404,9 @@ func (p *ProxyManager) RemoveAllRoutes() {
 
 // RemoveRouteNoReload removes a Caddy config file without triggering a reload.
 func (p *ProxyManager) RemoveRouteNoReload(subdomain string) {
+	if !validSubdomain.MatchString(subdomain) {
+		return
+	}
 	filePath := filepath.Join(p.cfg.CaddySitesDir, subdomain+".caddy")
 	os.Remove(filePath)
 }

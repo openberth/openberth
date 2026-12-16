@@ -34,6 +34,10 @@ import (
 //     the OAuth handler runs and the connector flow dies. /oauth/authorize
 //     stays under the CSRF check because the consent POST is browser-
 //     issued with cookies and is same-origin by construction.
+//  5. /api/login/exchange — the CLI's back-channel exchange of a one-time
+//     login code for its API key. It never reads cookies (the code is the
+//     credential, like /oauth/token), and the CLI sends no Origin header,
+//     so checking it only broke `berth login`.
 func CSRFMiddleware(cfg *config.Config, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !isUnsafeMethod(r.Method) {
@@ -47,7 +51,8 @@ func CSRFMiddleware(cfg *config.Config, next http.Handler) http.Handler {
 		p := r.URL.Path
 		if strings.HasPrefix(p, "/internal/") ||
 			strings.HasPrefix(p, "/_data/") || p == "/_data" ||
-			p == "/oauth/register" || p == "/oauth/token" {
+			p == "/oauth/register" || p == "/oauth/token" ||
+			p == "/api/login/exchange" {
 			next.ServeHTTP(w, r)
 			return
 		}

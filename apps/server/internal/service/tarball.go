@@ -9,10 +9,10 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/AmirSoleimani/openberth/apps/server/internal/runtime"
 	"github.com/AmirSoleimani/openberth/apps/server/internal/framework"
+	"github.com/AmirSoleimani/openberth/apps/server/internal/safefs"
 	"github.com/AmirSoleimani/openberth/apps/server/internal/store"
 )
 
@@ -30,6 +30,13 @@ const (
 // maxBytes and maxEntries set cumulative caps; 0 for either means use
 // DefaultMaxTarBytes / DefaultMaxTarEntries. Individual files are always
 // capped to DefaultMaxTarFileBytes.
+//
+// destDir may already contain files (tarball updates extract over the
+// existing tree, and a sandbox container can write into it), so every
+// filesystem operation goes through os.Root: a symlink sitting in destDir
+// can never redirect a write outside it. Only regular files and
+// directories are extracted, and special permission bits (setuid, setgid,
+// sticky) are dropped.
 func ExtractTarball(file io.Reader, destDir string, maxBytes int64, maxEntries int) error {
 	if maxBytes <= 0 {
 		maxBytes = DefaultMaxTarBytes
@@ -43,6 +50,15 @@ func ExtractTarball(file io.Reader, destDir string, maxBytes int64, maxEntries i
 		return fmt.Errorf("gzip: %w", err)
 	}
 	defer gz.Close()
+
+	if err := os.MkdirAll(destDir, 0755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(destDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 
 	tr := tar.NewReader(gz)
 	var totalBytes int64
@@ -61,16 +77,17 @@ func ExtractTarball(file io.Reader, destDir string, maxBytes int64, maxEntries i
 			return fmt.Errorf("tar: archive exceeds entry cap (%d > %d)", entries, maxEntries)
 		}
 
-		// Security: prevent path traversal
-		target := filepath.Join(destDir, hdr.Name)
-		if !strings.HasPrefix(filepath.Clean(target), filepath.Clean(destDir)) {
+		// Security: prevent path traversal. Leading slashes are treated as
+		// relative to destDir (as before); ".." escapes are skipped.
+		rel, ok := safefs.LocalPath(hdr.Name)
+		if !ok {
 			log.Printf("[tar] Blocked path traversal attempt: %s", hdr.Name)
 			continue
 		}
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			os.MkdirAll(target, 0755)
+			root.MkdirAll(rel, 0755)
 		case tar.TypeReg:
 			// Refuse before opening the file so a crafted archive can't fill disk
 			// one entry at a time by summing just-under-per-file-cap entries.
@@ -78,8 +95,10 @@ func ExtractTarball(file io.Reader, destDir string, maxBytes int64, maxEntries i
 				return fmt.Errorf("tar: archive exceeds cumulative byte cap (%d > %d)", totalBytes+hdr.Size, maxBytes)
 			}
 
-			os.MkdirAll(filepath.Dir(target), 0755)
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode))
+			if dir := filepath.Dir(rel); dir != "." {
+				root.MkdirAll(dir, 0755)
+			}
+			f, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode).Perm())
 			if err != nil {
 				return err
 			}
@@ -88,7 +107,9 @@ func ExtractTarball(file io.Reader, destDir string, maxBytes int64, maxEntries i
 				f.Close()
 				return err
 			}
-			f.Close()
+			if err := f.Close(); err != nil {
+				return err
+			}
 			totalBytes += n
 			if totalBytes > maxBytes {
 				return fmt.Errorf("tar: archive exceeds cumulative byte cap (%d > %d)", totalBytes, maxBytes)
@@ -109,6 +130,8 @@ const DefaultMaxBackupFileBytes int64 = 10 << 30 // 10 GiB per entry
 // ExtractBackup extracts a tar.gz backup into the data directory.
 // Validates paths to prevent path traversal. Applies the same
 // cumulative/entry caps as ExtractTarball unless the caller overrides.
+// Like ExtractTarball, all writes go through os.Root and special
+// permission bits are dropped.
 func ExtractBackup(file io.Reader, dataDir string, maxBytes int64, maxEntries int) error {
 	if maxBytes <= 0 {
 		// Backups are larger than deploy tarballs; use a roomier default.
@@ -124,8 +147,16 @@ func ExtractBackup(file io.Reader, dataDir string, maxBytes int64, maxEntries in
 	}
 	defer gz.Close()
 
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dataDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
 	tr := tar.NewReader(gz)
-	cleanBase := filepath.Clean(dataDir)
 	var totalBytes int64
 	var entries int
 
@@ -143,26 +174,26 @@ func ExtractBackup(file io.Reader, dataDir string, maxBytes int64, maxEntries in
 			return fmt.Errorf("tar: backup exceeds entry cap (%d > %d)", entries, maxEntries)
 		}
 
-		// Security: validate path
-		clean := filepath.Clean(hdr.Name)
-		if strings.HasPrefix(clean, "..") || filepath.IsAbs(clean) {
-			continue // skip path traversal attempts
-		}
-
-		target := filepath.Join(dataDir, clean)
-		if !strings.HasPrefix(filepath.Clean(target), cleanBase) {
+		// Security: validate path. Absolute paths and ".." escapes are skipped.
+		if filepath.IsAbs(filepath.Clean(hdr.Name)) {
 			continue
+		}
+		clean, ok := safefs.LocalPath(hdr.Name)
+		if !ok {
+			continue // skip path traversal attempts
 		}
 
 		switch hdr.Typeflag {
 		case tar.TypeDir:
-			os.MkdirAll(target, 0755)
+			root.MkdirAll(clean, 0755)
 		case tar.TypeReg:
 			if totalBytes+hdr.Size > maxBytes {
 				return fmt.Errorf("tar: backup exceeds cumulative byte cap (%d > %d)", totalBytes+hdr.Size, maxBytes)
 			}
-			os.MkdirAll(filepath.Dir(target), 0755)
-			f, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode))
+			if dir := filepath.Dir(clean); dir != "." {
+				root.MkdirAll(dir, 0755)
+			}
+			f, err := root.OpenFile(clean, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(hdr.Mode).Perm())
 			if err != nil {
 				return fmt.Errorf("create file %s: %w", clean, err)
 			}
@@ -171,7 +202,9 @@ func ExtractBackup(file io.Reader, dataDir string, maxBytes int64, maxEntries in
 				f.Close()
 				return fmt.Errorf("write file %s: %w", clean, err)
 			}
-			f.Close()
+			if err := f.Close(); err != nil {
+				return fmt.Errorf("write file %s: %w", clean, err)
+			}
 			totalBytes += n
 			if totalBytes > maxBytes {
 				return fmt.Errorf("tar: backup exceeds cumulative byte cap (%d > %d)", totalBytes, maxBytes)
@@ -184,6 +217,9 @@ func ExtractBackup(file io.Reader, dataDir string, maxBytes int64, maxEntries in
 // DeployTarball handles a tarball-based deployment.
 func (svc *Service) DeployTarball(user *store.User, p TarballDeployParams) (*DeployResult, error) {
 	if err := svc.checkDeployLimit(user.ID, user.MaxDeployments); err != nil {
+		return nil, err
+	}
+	if err := svc.validateResourceOverrides(user, p.Memory, p.CPUs); err != nil {
 		return nil, err
 	}
 
@@ -263,6 +299,9 @@ func (svc *Service) DeployTarball(user *store.User, p TarballDeployParams) (*Dep
 func (svc *Service) UpdateTarball(user *store.User, p TarballUpdateParams) (*UpdateResult, error) {
 	deploy, err := svc.updateOwnerGuard(p.DeployID, user)
 	if err != nil {
+		return nil, err
+	}
+	if err := svc.validateResourceOverrides(user, p.Memory, p.CPUs); err != nil {
 		return nil, err
 	}
 

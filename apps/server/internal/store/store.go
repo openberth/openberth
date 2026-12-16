@@ -14,13 +14,20 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// dsnPragmas configures every connection to the main database. busy_timeout
+// makes a writer wait for the lock instead of failing with SQLITE_BUSY:
+// deploys finish in background goroutines and record their status
+// concurrently, and a failed (unchecked) write left deployments stuck in
+// "building".
+const dsnPragmas = "?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
+
 type Store struct {
 	db        *sql.DB
 	masterKey [32]byte
 }
 
 func NewStore(dbPath string, masterKey [32]byte) (*Store, error) {
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
+	db, err := sql.Open("sqlite", dbPath+dsnPragmas)
 	if err != nil {
 		return nil, err
 	}
@@ -31,7 +38,26 @@ func NewStore(dbPath string, masterKey [32]byte) (*Store, error) {
 	if err := s.backfillTokenHashes(); err != nil {
 		return nil, err
 	}
+	s.scrubPlaintextTokens()
 	return s, nil
+}
+
+// hashedTokenKey is what the (primary-key) token column of sessions and
+// oauth_tokens holds instead of the plaintext bearer token. All lookups go
+// through token_hash; the column only has to stay unique.
+func hashedTokenKey(hash string) string {
+	return "h:" + hash
+}
+
+// scrubPlaintextTokens replaces plaintext session and OAuth tokens left by
+// earlier releases with their hash-derived key once the hash is in place, so
+// a copy of the database no longer yields live bearer tokens. User API keys
+// are kept: the CLI login exchange has to return the existing key. Safe to
+// run repeatedly; rows without a hash are left for backfillTokenHashes.
+func (s *Store) scrubPlaintextTokens() {
+	for _, table := range []string{"sessions", "oauth_tokens"} {
+		s.db.Exec("UPDATE " + table + " SET token = 'h:' || token_hash WHERE token_hash IS NOT NULL AND token_hash != '' AND token NOT LIKE 'h:%'")
+	}
 }
 
 // hashToken computes a deterministic HMAC-SHA256 of a bearer token using
@@ -247,6 +273,13 @@ func (s *Store) ensureSchema() error {
 	s.db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_token_hash ON sessions(token_hash) WHERE token_hash IS NOT NULL AND token_hash != ''")
 	s.db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_oauth_tokens_token_hash ON oauth_tokens(token_hash) WHERE token_hash IS NOT NULL AND token_hash != ''")
 
+	// Migration: bind SSO logins to the IdP's stable identity (issuer +
+	// subject) instead of matching by user name alone. Empty = not yet bound
+	// (accounts created before this release bind on their next SSO login).
+	s.db.Exec("ALTER TABLE users ADD COLUMN oidc_issuer TEXT DEFAULT ''")
+	s.db.Exec("ALTER TABLE users ADD COLUMN oidc_subject TEXT DEFAULT ''")
+	s.db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_oidc_identity ON users(oidc_issuer, oidc_subject) WHERE oidc_subject IS NOT NULL AND oidc_subject != ''")
+
 	return nil
 }
 
@@ -274,7 +307,7 @@ func (s *Store) Reopen(dbPath string) error {
 	os.Remove(dbPath + "-wal")
 	os.Remove(dbPath + "-shm")
 
-	db, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)")
+	db, err := sql.Open("sqlite", dbPath+dsnPragmas)
 	if err != nil {
 		return err
 	}

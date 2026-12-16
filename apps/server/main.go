@@ -61,6 +61,7 @@ func main() {
 		log.Fatalf("Failed to open database: %v", err)
 	}
 	defer dataStore.Close()
+	cfg.TightenPrivateFiles()
 
 	// Initialize services
 	rt, err := runtime.Load(cfg)
@@ -74,7 +75,7 @@ func main() {
 	// protected deploys would infinite-redirect until the config is rewritten
 	// by a deploy/update cycle. Idempotent — already-patched configs skip.
 	pm.UpgradeSiteConfigsForSSO()
-	ds := datastore.NewManager(cfg.PersistDir)
+	ds := datastore.NewManager(cfg.PersistDir, cfg.DatastoreDir)
 	defer ds.Close()
 
 	svc := service.NewService(cfg, dataStore, rt, pm, ds)
@@ -82,7 +83,7 @@ func main() {
 	svc.SetBandwidth(bt)
 
 	h := httphandler.NewHandlers(svc, version)
-	oauth := httphandler.NewOAuthHandlers(cfg, dataStore, h.Authenticate)
+	oauth := httphandler.NewOAuthHandlers(cfg, dataStore, h.SessionUser)
 	mcpH := mcphandler.NewMCPHandler(svc, h.Authenticate, version)
 
 	// ── Routes (Go 1.22+ enhanced patterns) ────────────────────────
@@ -149,6 +150,8 @@ func main() {
 	mux.HandleFunc("DELETE /api/admin/users/{name}", h.AdminDeleteUser)
 	mux.HandleFunc("PATCH /api/admin/users/{name}", h.AdminUpdateUser)
 	mux.HandleFunc("POST /api/admin/users/{name}/rotate-key", h.AdminRotateUserKey)
+	mux.HandleFunc("DELETE /api/admin/users/{name}/sso-link", h.AdminResetSSOLink)
+	mux.HandleFunc("PUT /api/admin/users/{name}/sso-link", h.AdminSetSSOLink)
 	mux.HandleFunc("GET /api/admin/backup", h.AdminBackup)
 	mux.HandleFunc("POST /api/admin/restore", h.AdminRestore)
 	mux.HandleFunc("POST /api/admin/deployments/{id}/backup", h.AdminBackupDeployment)
@@ -208,12 +211,18 @@ func main() {
 	// MCP Streamable HTTP endpoint (all methods)
 	mux.Handle("/mcp", mcpH)
 
-	// ── CSRF + CORS middleware chain ────────────────────────────────
-	// Order matters: CSRFMiddleware runs first so a cross-site POST gets
-	// 403 without ever reaching the handler; CORS then handles preflight
-	// and header emission for legit same-origin callers. Bearer-auth
-	// callers (CLI, MCP) skip CSRF entirely — see httphandler/csrf.go.
-	handler := httphandler.CSRFMiddleware(cfg, corsMiddleware(mux))
+	// ── Middleware chain ────────────────────────────────────────────
+	// Outermost first: non-canonical paths are rejected before ServeMux can
+	// redirect them (see RejectUncleanPaths), every response gets
+	// anti-framing headers, and unauthenticated auth endpoints get bounded
+	// bodies. Then CSRFMiddleware runs so a cross-site POST gets 403 without
+	// ever reaching the handler; CORS then handles preflight and header
+	// emission for legit same-origin callers. Bearer-auth callers (CLI, MCP)
+	// skip CSRF entirely — see httphandler/csrf.go.
+	handler := httphandler.RejectUncleanPaths(
+		httphandler.SecurityHeaders(
+			httphandler.LimitAuthBodies(
+				httphandler.CSRFMiddleware(cfg, corsMiddleware(mux)))))
 
 	// ── Startup reconciliation ──────────────────────────────────────
 	svc.ReconcileOnStartup()

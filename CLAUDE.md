@@ -20,7 +20,7 @@ cd apps/mcp && go build ./... && go vet ./...
 make lint                     # golangci-lint v2
 ```
 
-No automated tests yet. Verify manually against a running server.
+Run `go test ./...` per module (CI runs it too; server tests need the gallery built). Still verify behaviour changes against a running server.
 
 ## Architecture Rules
 
@@ -90,7 +90,7 @@ CLI reads and writes client-side fields (`name`, `ttl`, `memory`, `port`, `prote
 Encrypted secrets (AES-256-GCM envelope encryption) stored server-side. Master key auto-generated on first server start, saved in `config.json`. User-scoped or global (admin-only). Referenced by name at deploy time (`--secret NAME`), resolved JIT at container creation. Secret values never stored in `env_json`. Rotating a secret auto-restarts affected deployments via `RecreateRuntime` (runtime-only restart, ~5s, no rebuild). MCP tools: `berth_secret_set`, `berth_secret_list` (returns names + descriptions for AI discoverability), `berth_secret_delete`.
 
 ### Auth chain
-API key (`sc_` prefix) → OAuth token → Session cookie (`openberth_session`) → unauthenticated (nil)
+API key (`sc_` prefix) → OAuth token → Session cookie (`__Host-openberth_session` on HTTPS installs; legacy `openberth_session` still accepted when it is the only one) → unauthenticated (nil). Browser-only flows (`/login` auto-redirect, `/auth/sso-redirect`, OAuth consent) use `SessionUser` and ignore API keys.
 
 ## Gotchas
 

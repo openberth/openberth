@@ -64,8 +64,13 @@ func (s *Store) GetOAuthClient(clientID string) (*OAuthClient, error) {
 
 // ── OAuth Codes ───────────────────────────────────────────────────
 
+// OAuthCodeTTL bounds how long an authorization code can be exchanged.
+// Clients exchange it immediately after the redirect; OAuth 2.1 recommends
+// a short lifetime so an intercepted code is useless soon after.
+const OAuthCodeTTL = 10 * time.Minute
+
 func (s *Store) CreateOAuthCode(c *OAuthCode) error {
-	expiresAt := time.Now().Add(1 * time.Hour).UTC().Format("2006-01-02 15:04:05")
+	expiresAt := time.Now().Add(OAuthCodeTTL).UTC().Format("2006-01-02 15:04:05")
 	log.Printf("[oauth] Creating auth code: expires_at=%s datetime_now=%s",
 		expiresAt, time.Now().UTC().Format("2006-01-02 15:04:05"))
 	_, err := s.db.Exec(
@@ -106,6 +111,18 @@ func (s *Store) GetOAuthCode(code string) (*OAuthCode, error) {
 	return c, nil
 }
 
+// ConsumeOAuthCode atomically marks an unused code as used. It reports
+// false when the code was already used (or does not exist), so two
+// concurrent token requests cannot both redeem the same code.
+func (s *Store) ConsumeOAuthCode(code string) (bool, error) {
+	res, err := s.db.Exec("UPDATE oauth_codes SET used = 1 WHERE code = ? AND used = 0", code)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
 func (s *Store) MarkOAuthCodeUsed(code string) error {
 	_, err := s.db.Exec("UPDATE oauth_codes SET used = 1 WHERE code = ?", code)
 	return err
@@ -117,7 +134,7 @@ func (s *Store) CreateOAuthToken(t *OAuthToken) error {
 	expiresAt := t.ExpiresAt.UTC().Format("2006-01-02 15:04:05")
 	_, err := s.db.Exec(
 		"INSERT INTO oauth_tokens (token, token_hash, token_type, client_id, user_id, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
-		t.Token, s.hashToken(t.Token), t.TokenType, t.ClientID, t.UserID, expiresAt,
+		hashedTokenKey(s.hashToken(t.Token)), s.hashToken(t.Token), t.TokenType, t.ClientID, t.UserID, expiresAt,
 	)
 	return err
 }

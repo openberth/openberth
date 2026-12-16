@@ -10,7 +10,9 @@ package docker
 import (
 	"context"
 	"fmt"
+	"log"
 	"math/rand"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -18,6 +20,7 @@ import (
 	"github.com/AmirSoleimani/openberth/apps/server/internal/config"
 	"github.com/AmirSoleimani/openberth/apps/server/internal/framework"
 	"github.com/AmirSoleimani/openberth/apps/server/internal/runtime"
+	"github.com/AmirSoleimani/openberth/apps/server/internal/safefs"
 )
 
 // Driver is the Runtime implementation backed by the Docker engine.
@@ -38,6 +41,12 @@ func init() {
 func New(cfg *config.Config) (runtime.Runtime, error) {
 	d := &Driver{cfg: cfg}
 	d.gvisorReady = d.checkGVisor()
+	if !d.gvisorReady {
+		if cfg.RequireSecureIsolation {
+			return nil, fmt.Errorf("gVisor (runsc) is not usable and requireSecureIsolation is set; refusing to run untrusted code under runc")
+		}
+		log.Printf("[runtime] WARNING: gVisor (runsc) is not usable — deployments will run under the default runc runtime with weaker isolation. Set \"requireSecureIsolation\": true in config.json to refuse to start instead.")
+	}
 	return d, nil
 }
 
@@ -52,13 +61,57 @@ func (d *Driver) Capabilities() runtime.Capabilities {
 
 // ── Helpers ─────────────────────────────────────────────────────────────
 
+// gvisorProbeImages are tried (in order) to verify that runsc can actually
+// run a container. They are images the installer has already pulled, so
+// the check does not depend on reaching a registry at boot — previously a
+// registry hiccup while pulling hello-world silently disabled gVisor until
+// the next restart.
+var gvisorProbeImages = []struct {
+	image string
+	cmd   []string
+}{
+	{"hello-world", nil},
+	{framework.ImageStatic, []string{"true"}},
+	{"node:20-slim", []string{"true"}},
+}
+
 func (d *Driver) checkGVisor() bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "docker", "run", "--rm", "--runtime=runsc", "hello-world")
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	return cmd.Run() == nil
+	// Is the runtime registered with Docker at all? If not, there is
+	// nothing to probe.
+	out, err := execCmdTimeout("docker", 15*time.Second, "info", "--format", "{{json .Runtimes}}")
+	if err != nil || !strings.Contains(out, `"runsc"`) {
+		return false
+	}
+	// Probe with the first probe image that is already present locally;
+	// two attempts keep a broken-but-registered runsc from stalling startup.
+	for attempt := 1; attempt <= 2; attempt++ {
+		probed := false
+		for _, p := range gvisorProbeImages {
+			if _, err := execCmdTimeout("docker", 15*time.Second, "image", "inspect", p.image); err != nil {
+				continue // not present locally
+			}
+			probed = true
+			args := append([]string{"run", "--rm", "--pull=never", "--network=none", "--runtime=runsc", p.image}, p.cmd...)
+			if _, err := execCmdTimeout("docker", 20*time.Second, args...); err == nil {
+				return true
+			}
+			break
+		}
+		if !probed {
+			// No probe image cached: fall back to the original check, which
+			// pulls hello-world.
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			err := exec.CommandContext(ctx, "docker", "run", "--rm", "--runtime=runsc", "hello-world").Run()
+			cancel()
+			if err == nil {
+				return true
+			}
+		}
+		if attempt < 2 {
+			time.Sleep(2 * time.Second)
+		}
+	}
+	return false
 }
 
 func (d *Driver) findPort() (int, error) {
@@ -155,6 +208,20 @@ func runtimeImage(opts runtime.DeployOpts) string {
 		return opts.RunImage
 	}
 	return opts.Image
+}
+
+// writeGeneratedScript writes a server-generated script into a deployment's
+// code directory. Code directories of sandboxes (and of deployments promoted
+// from a sandbox) have been writable by tenant code, so whatever currently
+// sits at that name — possibly a symlink pointing at a host file — is
+// replaced rather than written through.
+func writeGeneratedScript(codeDir, name, content string) error {
+	root, err := os.OpenRoot(codeDir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return safefs.ReplaceFile(root, name, []byte(content), 0755)
 }
 
 func execCmd(name string, args ...string) (string, error) {

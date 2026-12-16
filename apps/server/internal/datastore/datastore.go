@@ -4,13 +4,18 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/rs/xid"
 	_ "modernc.org/sqlite"
+
+	"github.com/AmirSoleimani/openberth/apps/server/internal/safefs"
 )
 
 const (
@@ -33,20 +38,55 @@ type CollectionInfo struct {
 	Count int    `json:"count"`
 }
 
+// Manager owns the per-deployment document stores behind the /_data API.
+//
+// Each store lives at <storeDir>/<deploymentID>/store.db, a directory only
+// the daemon can write. Earlier releases kept it at
+// <persistDir>/<deploymentID>/store.db — inside the deployment's /data bind
+// mount — where tenant code could replace it (or its -wal/-shm files) with a
+// symlink and make the root daemon open another tenant's store or create
+// files anywhere on the host. Legacy stores are copied over on first use
+// (see migrateLegacy); the legacy file itself is left untouched.
 type Manager struct {
-	persistDir string
+	persistDir string // legacy location, read once for migration
+	storeDir   string // current location
 	mu         sync.Mutex
 	dbs        map[string]*sql.DB
 }
 
-func NewManager(persistDir string) *Manager {
+// NewManager returns a Manager storing databases under storeDir and
+// migrating legacy databases from persistDir on first access.
+func NewManager(persistDir, storeDir string) *Manager {
 	return &Manager{
 		persistDir: persistDir,
+		storeDir:   storeDir,
 		dbs:        make(map[string]*sql.DB),
 	}
 }
 
+// maxLegacyStoreBytes bounds how much the one-time migration copies from a
+// legacy store file (the API itself caps stores at maxDBSize).
+const maxLegacyStoreBytes = 1 << 30
+
+// validDeploymentID rejects IDs that could escape the store directory.
+// Deployment IDs are xids; this is a defensive check, not a format check.
+func validDeploymentID(id string) bool {
+	return id != "" && filepath.IsLocal(id) && !strings.ContainsAny(id, `/\`)
+}
+
+// StoreDir returns the directory holding the store for deploymentID.
+func (m *Manager) StoreDir(deploymentID string) string {
+	return filepath.Join(m.storeDir, deploymentID)
+}
+
+func (m *Manager) dbPath(deploymentID string) string {
+	return filepath.Join(m.storeDir, deploymentID, "store.db")
+}
+
 func (m *Manager) getDB(deploymentID string) (*sql.DB, error) {
+	if !validDeploymentID(deploymentID) {
+		return nil, fmt.Errorf("invalid deployment id")
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -54,9 +94,12 @@ func (m *Manager) getDB(deploymentID string) (*sql.DB, error) {
 		return db, nil
 	}
 
-	dir := filepath.Join(m.persistDir, deploymentID)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return nil, fmt.Errorf("create persist dir: %w", err)
+	dir := m.StoreDir(deploymentID)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, fmt.Errorf("create store dir: %w", err)
+	}
+	if err := m.migrateLegacy(deploymentID, dir); err != nil {
+		return nil, fmt.Errorf("migrate legacy store: %w", err)
 	}
 
 	dbPath := filepath.Join(dir, "store.db")
@@ -100,7 +143,12 @@ func (m *Manager) CloseAll() {
 	m.Close()
 }
 
+// DeleteDB closes and removes the store for deploymentID. The legacy copy
+// (if any) lives in the persist dir, which the caller removes as a whole.
 func (m *Manager) DeleteDB(deploymentID string) error {
+	if !validDeploymentID(deploymentID) {
+		return fmt.Errorf("invalid deployment id")
+	}
 	m.mu.Lock()
 	if db, ok := m.dbs[deploymentID]; ok {
 		db.Close()
@@ -108,15 +156,85 @@ func (m *Manager) DeleteDB(deploymentID string) error {
 	}
 	m.mu.Unlock()
 
-	dbPath := filepath.Join(m.persistDir, deploymentID, "store.db")
-	os.Remove(dbPath)
-	os.Remove(dbPath + "-wal")
-	os.Remove(dbPath + "-shm")
+	return os.RemoveAll(m.StoreDir(deploymentID))
+}
+
+// migrateLegacy copies a pre-relocation store (<persistDir>/<id>/store.db and
+// its WAL) into dir, once, before the store is first opened. The legacy
+// directory is tenant-writable, so files are opened through os.Root, must be
+// regular files, and are copied rather than opened in place; anything else
+// (a planted symlink or FIFO) is ignored. The legacy file is never modified
+// or deleted.
+func (m *Manager) migrateLegacy(deploymentID, dir string) error {
+	newPath := filepath.Join(dir, "store.db")
+	if _, err := os.Lstat(newPath); err == nil {
+		return nil // already migrated, or created by this release
+	}
+	root, err := os.OpenRoot(filepath.Join(m.persistDir, deploymentID))
+	if err != nil {
+		return nil // no persist dir: nothing to migrate
+	}
+	defer root.Close()
+	fi, err := root.Lstat("store.db")
+	if err != nil {
+		return nil // no legacy store
+	}
+	if !fi.Mode().IsRegular() {
+		log.Printf("[datastore] %s: ignoring legacy store.db that is not a regular file (%s)", deploymentID, fi.Mode().Type())
+		return nil
+	}
+
+	// The WAL may hold committed transactions that were never checkpointed,
+	// so copy it alongside the main file. It is placed first: store.db is
+	// the "migrated" marker, so it must be the last file to appear.
+	if wfi, err := root.Lstat("store.db-wal"); err == nil && wfi.Mode().IsRegular() {
+		if err := copyLegacyFile(root, "store.db-wal", newPath+"-wal"); err != nil {
+			os.Remove(newPath + "-wal")
+			return err
+		}
+	}
+	if err := copyLegacyFile(root, "store.db", newPath); err != nil {
+		os.Remove(newPath + "-wal")
+		return err
+	}
+	log.Printf("[datastore] %s: migrated /_data store out of the persist dir", deploymentID)
 	return nil
 }
 
+// copyLegacyFile copies a regular file from the tenant-writable legacy dir
+// to dst via a temp file and an atomic rename.
+func copyLegacyFile(root *os.Root, name, dst string) error {
+	src, info, err := safefs.OpenRegular(root, name)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	if info.Size() > maxLegacyStoreBytes {
+		return fmt.Errorf("%s is too large to migrate (%d bytes)", name, info.Size())
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".migrate-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := io.Copy(tmp, io.LimitReader(src, maxLegacyStoreBytes)); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp.Name(), 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), dst)
+}
+
 func (m *Manager) checkDBSize(deploymentID string) error {
-	dbPath := filepath.Join(m.persistDir, deploymentID, "store.db")
+	if !validDeploymentID(deploymentID) {
+		return fmt.Errorf("invalid deployment id")
+	}
+	dbPath := m.dbPath(deploymentID)
 	info, err := os.Stat(dbPath)
 	if err != nil {
 		return nil // file doesn't exist yet, that's fine

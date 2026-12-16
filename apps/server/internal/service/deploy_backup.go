@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/AmirSoleimani/openberth/apps/server/internal/safefs"
 	"github.com/AmirSoleimani/openberth/apps/server/internal/store"
 	"github.com/rs/xid"
 )
@@ -173,6 +175,16 @@ func (svc *Service) DeploymentBackup(deployID, passphrase, openberthVersion, adm
 		writeDirToTarFiltered(tw, persistDir, "persist", "")
 	}
 
+	// datastore/ — the /_data document store. Archives from releases that
+	// kept the store inside persist/ have no datastore/ entry; restoring
+	// them works because the store is migrated out of persist/ on first use.
+	if svc.DataStore != nil {
+		storeDir := svc.DataStore.StoreDir(deploy.ID)
+		if _, err := os.Stat(storeDir); err == nil {
+			writeDirToTarFiltered(tw, storeDir, "datastore", "")
+		}
+	}
+
 	// bandwidth.json — optional; only if there's history to carry.
 	if hist, err := svc.Store.GetBandwidthHistory(deploy.ID, 200); err == nil && len(hist) > 0 {
 		bwBytes, _ := json.MarshalIndent(bandwidthHistory{Periods: hist}, "", "  ")
@@ -240,7 +252,9 @@ func (svc *Service) DeploymentRestore(in io.Reader, passphrase string, caller *s
 	}
 
 	newID := xid.New().String()
-	base := manifest.OriginalSubdomain
+	// The manifest is user-supplied data: only reuse its subdomain if it is
+	// a valid one (it ends up in a Caddy site address and file name).
+	base := SanitizeName(manifest.OriginalSubdomain)
 	if base == "" {
 		base = SanitizeName(manifest.Deployment.Name)
 	}
@@ -285,6 +299,21 @@ func (svc *Service) DeploymentRestore(in io.Reader, passphrase string, caller *s
 			os.RemoveAll(targetSource)
 			os.RemoveAll(stagingDir)
 			return nil, ErrInternal("Failed to place persist: " + err.Error())
+		}
+	}
+
+	stagedStore := filepath.Join(stagingDir, "datastore")
+	if _, err := os.Stat(stagedStore); err == nil && svc.DataStore != nil {
+		targetStore := svc.DataStore.StoreDir(newID)
+		err := os.MkdirAll(filepath.Dir(targetStore), 0700)
+		if err == nil {
+			err = os.Rename(stagedStore, targetStore)
+		}
+		if err != nil {
+			os.RemoveAll(targetSource)
+			os.RemoveAll(targetPersist)
+			os.RemoveAll(stagingDir)
+			return nil, ErrInternal("Failed to place datastore: " + err.Error())
 		}
 	}
 
@@ -366,26 +395,36 @@ func writeBytesToTar(tw *tar.Writer, name string, data []byte) error {
 // tarPrefix. When skipPrefix is non-empty, entries whose path-relative-
 // to-srcDir starts with it are skipped (and dirs are pruned from the
 // walk). Used to exclude .openberth/ from per-deployment archives.
+//
+// srcDir may be writable by tenant code (persist/ is the container's /data,
+// sandbox source is bind-mounted rw), so only directories and regular files
+// are archived, every open goes through os.Root, and FIFOs / sockets /
+// symlinks are skipped (restore never recreated symlinks anyway).
 func writeDirToTarFiltered(tw *tar.Writer, srcDir, tarPrefix, skipPrefix string) {
-	filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-		rel, _ := filepath.Rel(srcDir, path)
-		if rel == "." {
-			return nil
-		}
+	safefs.Walk(srcDir, func(rel string, d fs.DirEntry, root *os.Root) error {
 		if skipPrefix != "" && strings.HasPrefix(rel, skipPrefix) {
-			if info.IsDir() {
-				return filepath.SkipDir
+			if d.IsDir() {
+				return fs.SkipDir
 			}
 			return nil
 		}
 		tarPath := filepath.Join(tarPrefix, rel)
-		if info.IsDir() {
-			tw.WriteHeader(&tar.Header{Name: tarPath + "/", Typeflag: tar.TypeDir, Mode: int64(info.Mode()), ModTime: info.ModTime()})
+		if d.IsDir() {
+			info, err := d.Info()
+			if err != nil {
+				return nil
+			}
+			tw.WriteHeader(&tar.Header{Name: tarPath + "/", Typeflag: tar.TypeDir, Mode: int64(info.Mode().Perm()), ModTime: info.ModTime()})
 			return nil
 		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		f, info, err := safefs.OpenRegular(root, rel)
+		if err != nil {
+			return nil
+		}
+		defer f.Close()
 		header, err := tar.FileInfoHeader(info, "")
 		if err != nil {
 			return nil
@@ -394,12 +433,7 @@ func writeDirToTarFiltered(tw *tar.Writer, srcDir, tarPrefix, skipPrefix string)
 		if err := tw.WriteHeader(header); err != nil {
 			return nil
 		}
-		f, err := os.Open(path)
-		if err != nil {
-			return nil
-		}
-		defer f.Close()
-		io.Copy(tw, f)
+		safefs.CopyPadded(tw, f, header.Size)
 		return nil
 	})
 }

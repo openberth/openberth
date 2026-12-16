@@ -91,6 +91,9 @@ func (svc *Service) DeployCode(user *store.User, p CodeDeployParams) (*DeployRes
 	if err := svc.checkDeployLimit(user.ID, user.MaxDeployments); err != nil {
 		return nil, err
 	}
+	if err := svc.validateResourceOverrides(user, p.Memory, p.CPUs); err != nil {
+		return nil, err
+	}
 
 	id, name, subdomain, err := svc.generateDeployIdentity(p.Name, "app-", "")
 	if err != nil {
@@ -179,25 +182,34 @@ func (svc *Service) UpdateCode(user *store.User, p CodeUpdateParams) (*UpdateRes
 	if err != nil {
 		return nil, err
 	}
+	if err := svc.validateResourceOverrides(user, p.Memory, p.CPUs); err != nil {
+		return nil, err
+	}
 
 	codeDir := filepath.Join(svc.Cfg.DeploysDir, deploy.ID)
 
-	// Clear existing files (keep .openberth hidden files)
-	entries, _ := os.ReadDir(codeDir)
-	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), ".openberth") {
-			os.RemoveAll(filepath.Join(codeDir, e.Name()))
-		}
-	}
-
+	// Validate every path before touching the existing tree, so a bad
+	// request can't leave the deployment half-cleared.
 	if err := pathTraversalGuard(codeDir, p.Files); err != nil {
 		return nil, err
 	}
-	for relPath, content := range p.Files {
-		clean := filepath.Clean(relPath)
-		fullPath := filepath.Join(codeDir, clean)
-		os.MkdirAll(filepath.Dir(fullPath), 0755)
-		os.WriteFile(fullPath, []byte(content), 0644)
+
+	// Clear existing files (keep .openberth hidden files). Removal goes
+	// through os.Root and never follows symlinks.
+	root, err := os.OpenRoot(codeDir)
+	if err != nil {
+		return nil, ErrInternal("Failed to open deployment source: " + err.Error())
+	}
+	entries, _ := os.ReadDir(codeDir)
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), ".openberth") {
+			root.RemoveAll(e.Name())
+		}
+	}
+	root.Close()
+
+	if err := writeCodeFiles(codeDir, p.Files); err != nil {
+		return nil, ErrInternal("Failed to write file: " + err.Error())
 	}
 
 	// Update stored secrets if provided

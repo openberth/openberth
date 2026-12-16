@@ -102,9 +102,8 @@ func (h *Handlers) Authenticate(r *http.Request) *store.User {
 	}
 
 	// 2. Check session cookie
-	cookie, err := r.Cookie("openberth_session")
-	if err == nil && strings.HasPrefix(cookie.Value, "ses_") {
-		user, _ := h.svc.Store.GetUserBySession(cookie.Value)
+	if tok := h.sessionToken(r); tok != "" {
+		user, _ := h.svc.Store.GetUserBySession(tok)
 		return user
 	}
 
@@ -154,7 +153,7 @@ func (h *Handlers) createSession(w http.ResponseWriter, userID string) string {
 		log.Printf("[session] Failed to create session for user %s: %v", userID, err)
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name:     "openberth_session",
+		Name:     h.cookieName(legacySessionCookie, hostSessionCookie),
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
@@ -162,34 +161,32 @@ func (h *Handlers) createSession(w http.ResponseWriter, userID string) string {
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   7 * 24 * 60 * 60,
 	})
+	if !h.svc.Cfg.Insecure {
+		// Drop a pre-upgrade cookie so only the __Host- one remains.
+		expireCookie(w, legacySessionCookie)
+	}
 	return token
 }
 
 // clearSession deletes the session from DB and clears the cookie.
 func (h *Handlers) clearSession(w http.ResponseWriter, r *http.Request) {
-	cookie, err := r.Cookie("openberth_session")
-	if err == nil {
-		h.svc.Store.DeleteSession(cookie.Value)
+	if tok := h.sessionToken(r); tok != "" {
+		h.svc.Store.DeleteSession(tok)
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     "openberth_session",
-		Value:    "",
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   true,
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   -1,
-	})
+	expireCookie(w, legacySessionCookie)
+	if !h.svc.Cfg.Insecure {
+		expireCookie(w, hostSessionCookie)
+	}
 }
 
 // ssoTokenQueryParam is the URL query key used to hand an SSO token from
 // the UI host back to the tenant subdomain on first visit.
 const ssoTokenQueryParam = "__berth_sso"
 
-// ssoTenantCookieName is the host-scoped cookie that carries the signed
-// SSO token after the first handoff. Short-lived; signed; keyed to the
-// specific tenant subdomain via the master-key derivation in service.MintSSOToken.
-const ssoTenantCookieName = "berth_sso"
+// The tenant SSO cookie (hostTenantSSOCookie / legacyTenantSSOCookie in
+// cookies.go) is the host-scoped cookie that carries the signed SSO token
+// after the first handoff. Short-lived; signed; keyed to the specific tenant
+// subdomain via the master-key derivation in service.MintSSOToken.
 
 // AuthCheck is used by Caddy forward_auth for SSO-protected deployments.
 //
@@ -238,8 +235,15 @@ func (h *Handlers) AuthCheck(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Path 2: returning visitor. Tenant-scoped cookie set on a prior visit.
-	if cookie, err := r.Cookie(ssoTenantCookieName); err == nil && cookie.Value != "" {
-		if userID, err := service.VerifySSOToken(masterKey, subdomain, cookie.Value); err == nil {
+	// Every candidate is checked: another tenant can plant a same-named
+	// cookie on the parent domain, and trusting only the first one would let
+	// it lock this visitor out in a redirect loop.
+	candidates := append(cookieValues(r, hostTenantSSOCookie), cookieValues(r, legacyTenantSSOCookie)...)
+	for _, value := range candidates {
+		if value == "" {
+			continue
+		}
+		if userID, err := service.VerifySSOToken(masterKey, subdomain, value); err == nil {
 			user, _ := h.svc.Store.GetUserByID(userID)
 			if user != nil && h.tenantAccessAllowed(user, subdomain) {
 				w.Header().Set("X-OpenBerth-User", user.Name)
@@ -247,7 +251,7 @@ func (h *Handlers) AuthCheck(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		// Cookie invalid/expired/ACL-changed → fall through.
+		// Cookie invalid/expired/ACL-changed → try the next one, then fall through.
 	}
 
 	// Path 3: no valid tenant auth. Send the browser to the UI host for a
@@ -278,7 +282,10 @@ func (h *Handlers) SSORedirect(w http.ResponseWriter, r *http.Request) {
 		returnPath = "/"
 	}
 
-	user := h.Authenticate(r)
+	// Browser-only flow: authenticate by session cookie, never by API key,
+	// so a CLI/MCP client that follows a redirect here cannot be made to
+	// mint a tenant token (and forward its API key to the tenant host).
+	user := h.SessionUser(r)
 	if user == nil {
 		loginURL := "/login?redirect=" + url.QueryEscape(r.URL.String())
 		http.Redirect(w, r, loginURL, http.StatusTemporaryRedirect)
@@ -331,7 +338,7 @@ func (h *Handlers) tenantAccessAllowed(user *store.User, subdomain string) bool 
 // scopes to this specific tenant subdomain and nowhere else.
 func (h *Handlers) setTenantSSOCookie(w http.ResponseWriter, token string) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     ssoTenantCookieName,
+		Name:     h.cookieName(legacyTenantSSOCookie, hostTenantSSOCookie),
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true,
@@ -345,16 +352,14 @@ func (h *Handlers) setTenantSSOCookie(w http.ResponseWriter, token string) {
 }
 
 // tenantURL composes an absolute URL for a path on the given tenant
-// subdomain, respecting the Insecure config flag for dev installs.
+// subdomain. The host is built by the proxy, the one place that knows the
+// install's URL shape (nested or flat) and scheme, so SSO tokens are only
+// ever sent to the deployment's real host.
 func (h *Handlers) tenantURL(subdomain, path string) string {
-	scheme := "https"
-	if h.svc.Cfg.Insecure {
-		scheme = "http"
-	}
 	if path == "" {
 		path = "/"
 	}
-	return scheme + "://" + subdomain + "." + h.svc.Cfg.Domain + path
+	return h.svc.Proxy.DeployURL(subdomain) + path
 }
 
 // extractSSOTokenFromURI returns the value of the __berth_sso query param

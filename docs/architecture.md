@@ -249,7 +249,7 @@ Every container — build and runtime — runs inside gVisor's `runsc` runtime. 
 
 On top of gVisor:
 
-- **All Linux capabilities dropped.** Process runs as unprivileged user.
+- **All Linux capabilities dropped.** Processes run as the image's default user (usually root inside the sandbox) with every capability removed; gVisor keeps that root away from the host kernel. The daemon never follows tenant-controlled paths on the host: everything it reads or writes inside sandbox code dirs and `/data` goes through `os.Root`, which refuses symlinks that leave the directory.
 - **`no-new-privileges`** prevents escalation via setuid binaries.
 - **Resource ceilings**: configurable memory, CPU, PID limits, and network transfer quota per deployment.
 - **Network quota** (optional): Caddy access log based byte cap per deployment. The bandwidth tracker tails Caddy's structured log, aggregates response bytes per subdomain, and rewrites the site config to serve 503 when quota is exceeded. Configurable via admin settings or per-deployment API override.
@@ -282,7 +282,7 @@ See [persistent-data.md](persistent-data.md) for full details. In summary:
 - **`/data` bind mount** — every dynamic container gets a persistent directory surviving rebuilds
 - **`/_data/*` REST API** — built-in document store for any deployment (including static HTML)
 
-Both share the same host directory per deployment (`/var/lib/openberth/persist/{id}/`).
+The `/data` directory lives at `/var/lib/openberth/persist/{id}/` on the host. The `/_data` store lives in a separate, daemon-only directory (`/var/lib/openberth/datastore/{id}/store.db`) that is never mounted into containers, so tenant code cannot tamper with how the daemon opens it. Stores created by older releases inside `persist/{id}/` are copied over automatically the first time the `/_data` API is used; the old file is left in place.
 
 ## Environment Variables & Port Configuration
 
@@ -314,8 +314,8 @@ User-scoped (or admin-global) encrypted secrets stored server-side. Uses AES-256
   openberth.db               SQLite (users + deployments + secrets)
   config.json                 Server config (includes masterKey for encryption)
   deploys/<id>/               Extracted project code per deployment
-  persist/<id>/               Persistent data directory per deployment
-  persist/<id>/store.db       SQLite document store (/_data API)
+  persist/<id>/               Persistent data directory per deployment (container /data)
+  datastore/<id>/store.db     SQLite document store (/_data API), daemon-only
 /etc/caddy/
   Caddyfile                   Main config
   sites/<subdomain>.caddy     Per-deploy reverse proxy

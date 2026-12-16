@@ -31,10 +31,16 @@ type bucket struct {
 }
 
 func newLoginRateLimiter() *rateLimiter {
+	return newRateLimiter(5, time.Minute)
+}
+
+// newRateLimiter returns a limiter allowing a burst of capacity attempts per
+// key, refilling one token every refill.
+func newRateLimiter(capacity int, refill time.Duration) *rateLimiter {
 	return &rateLimiter{
 		buckets:  make(map[string]*bucket),
-		capacity: 5,
-		refill:   time.Minute,
+		capacity: capacity,
+		refill:   refill,
 		idleTTL:  30 * time.Minute,
 		lastGC:   time.Now(),
 	}

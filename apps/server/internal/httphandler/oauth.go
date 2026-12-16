@@ -18,15 +18,56 @@ import (
 
 // OAuthHandlers holds the OAuth endpoint handlers.
 type OAuthHandlers struct {
-	cfg   *config.Config
-	store *store.Store
-	auth  func(r *http.Request) *store.User // shared authenticator from Handlers
+	cfg             *config.Config
+	store           *store.Store
+	auth            func(r *http.Request) *store.User // browser-session authenticator from Handlers
+	registerLimiter *rateLimiter
 }
 
 // NewOAuthHandlers creates a new OAuthHandlers instance.
-// The auth parameter is typically Handlers.Authenticate.
+// The auth parameter should be Handlers.SessionUser: the authorize/consent
+// pages are browser flows and must not accept API keys.
 func NewOAuthHandlers(cfg *config.Config, s *store.Store, auth func(r *http.Request) *store.User) *OAuthHandlers {
-	return &OAuthHandlers{cfg: cfg, store: s, auth: auth}
+	return &OAuthHandlers{
+		cfg:   cfg,
+		store: s,
+		auth:  auth,
+		// Dynamic client registration is unauthenticated by design (RFC 7591);
+		// cap it per client IP so it can't be used to grow the database without
+		// bound. Generous enough for many users connecting at once.
+		registerLimiter: newRateLimiter(60, 10*time.Second),
+	}
+}
+
+// Limits for dynamically registered clients.
+const (
+	maxRedirectURIs      = 10
+	maxRedirectURILength = 2048
+	maxClientNameLength  = 256
+)
+
+// validRedirectURI accepts absolute redirect URIs as used by MCP clients:
+// https, http (local/native apps), and custom app schemes. It rejects
+// script/data/file schemes, fragments (forbidden by RFC 6749), and http(s)
+// URIs with embedded credentials, which would make the consent page show a
+// misleading host.
+func validRedirectURI(u string) bool {
+	if u == "" || len(u) > maxRedirectURILength {
+		return false
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Scheme == "" || parsed.Fragment != "" || strings.Contains(u, "#") {
+		return false
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "javascript", "data", "vbscript", "file", "blob":
+		return false
+	case "http", "https":
+		if parsed.Host == "" || parsed.User != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // ── RFC 9728: Protected Resource Metadata ─────────────────────────
@@ -61,6 +102,14 @@ func (o *OAuthHandlers) Register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ip := clientIP(r)
+	if !o.registerLimiter.Allow(ip) {
+		w.Header().Set("Retry-After", "60")
+		jsonErr(w, 429, "Too many client registrations. Try again shortly.")
+		return
+	}
+	o.registerLimiter.Consume(ip)
+
 	var body struct {
 		RedirectURIs []string `json:"redirect_uris"`
 		ClientName   string   `json:"client_name"`
@@ -71,6 +120,20 @@ func (o *OAuthHandlers) Register(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(body.RedirectURIs) == 0 {
 		jsonErr(w, 400, "redirect_uris required")
+		return
+	}
+	if len(body.RedirectURIs) > maxRedirectURIs {
+		jsonErr(w, 400, fmt.Sprintf("At most %d redirect_uris are allowed", maxRedirectURIs))
+		return
+	}
+	for _, u := range body.RedirectURIs {
+		if !validRedirectURI(u) {
+			jsonErr(w, 400, "Invalid redirect_uri: "+u)
+			return
+		}
+	}
+	if len(body.ClientName) > maxClientNameLength {
+		jsonErr(w, 400, "client_name too long")
 		return
 	}
 
@@ -423,7 +486,12 @@ func (o *OAuthHandlers) tokenAuthCode(w http.ResponseWriter, p tokenParams) {
 		return
 	}
 
-	o.store.MarkOAuthCodeUsed(code)
+	// Redeem atomically: two concurrent requests with the same code must not
+	// both receive tokens.
+	if ok, err := o.store.ConsumeOAuthCode(code); err != nil || !ok {
+		jsonErr(w, 400, "Authorization code already used")
+		return
+	}
 
 	accessToken := "sat_" + service.RandomHex(32)
 	refreshToken := "srt_" + service.RandomHex(32)

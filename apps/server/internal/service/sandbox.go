@@ -11,6 +11,7 @@ import (
 
 	"github.com/AmirSoleimani/openberth/apps/server/internal/framework"
 	"github.com/AmirSoleimani/openberth/apps/server/internal/runtime"
+	"github.com/AmirSoleimani/openberth/apps/server/internal/safefs"
 	"github.com/AmirSoleimani/openberth/apps/server/internal/store"
 )
 
@@ -21,6 +22,9 @@ func (svc *Service) CreateSandbox(user *store.User, p SandboxCreateParams) (*Dep
 		return nil, err
 	}
 	if err := svc.checkDeployLimit(user.ID, user.MaxDeployments); err != nil {
+		return nil, err
+	}
+	if err := svc.validateResourceOverrides(user, p.Memory, ""); err != nil {
 		return nil, err
 	}
 
@@ -147,22 +151,29 @@ func (svc *Service) SandboxPush(user *store.User, p PushParams) (*PushResult, er
 		"go.mod": true, "go.sum": true,
 	}
 
+	// The sandbox container mounts codeDir read-write, so tenant code can
+	// plant symlinks in it. All writes and deletes go through os.Root, which
+	// refuses to follow a symlink out of codeDir.
+	root, err := os.OpenRoot(codeDir)
+	if err != nil {
+		return nil, ErrInternal("Failed to open sandbox source: " + err.Error())
+	}
+	defer root.Close()
+
 	for _, change := range p.Changes {
-		clean := filepath.Clean(change.Path)
-		fullPath := filepath.Join(codeDir, clean)
-		if !strings.HasPrefix(fullPath, codeDir+string(filepath.Separator)) && fullPath != codeDir {
+		clean, ok := safefs.LocalPath(change.Path)
+		if !ok {
 			return nil, ErrBadRequest(fmt.Sprintf("Invalid file path: %s", change.Path))
 		}
 
 		switch change.Op {
 		case "write":
-			os.MkdirAll(filepath.Dir(fullPath), 0755)
-			if err := os.WriteFile(fullPath, []byte(change.Content), 0644); err != nil {
+			if err := safefs.WriteFile(root, clean, []byte(change.Content), 0644); err != nil {
 				return nil, ErrInternal("Failed to write file: " + err.Error())
 			}
 			updated++
 		case "delete":
-			os.Remove(fullPath)
+			root.Remove(clean)
 			deleted++
 		default:
 			return nil, ErrBadRequest(fmt.Sprintf("Invalid op '%s'. Use 'write' or 'delete'.", change.Op))
@@ -177,7 +188,9 @@ func (svc *Service) SandboxPush(user *store.User, p PushParams) (*PushResult, er
 	var touchPaths []string
 	for _, change := range p.Changes {
 		if change.Op == "write" {
-			touchPaths = append(touchPaths, shellQuote("/app/"+filepath.Clean(change.Path)))
+			if clean, ok := safefs.LocalPath(change.Path); ok {
+				touchPaths = append(touchPaths, shellQuote("/app/"+clean))
+			}
 		}
 	}
 	if len(touchPaths) > 0 {
@@ -323,6 +336,9 @@ func (svc *Service) PromoteSandbox(user *store.User, p PromoteParams) (*DeployRe
 	if deploy.Locked {
 		return nil, ErrBadRequest("Deployment is locked. Unlock it first.")
 	}
+	if err := svc.validateResourceOverrides(user, p.Memory, p.CPUs); err != nil {
+		return nil, err
+	}
 
 	codeDir := filepath.Join(svc.Cfg.DeploysDir, deploy.ID)
 
@@ -372,8 +388,10 @@ func (svc *Service) PromoteSandbox(user *store.User, p PromoteParams) (*DeployRe
 		userEnv[k] = v
 	}
 	svc.Store.UpdateDeploymentEnvJSON(deploy.ID, marshalEnv(userEnv))
-	// Resolve secrets JIT for container
-	buildEnvVars, envVars, err := svc.mergeEnvAndSecrets(user.ID, userEnv, secretNames)
+	// Resolve secrets JIT for container — always the owner's secrets, even
+	// when an admin performs the promote (the caller's own same-named
+	// secrets must never leak into someone else's container).
+	buildEnvVars, envVars, err := svc.mergeEnvAndSecrets(deploy.UserID, userEnv, secretNames)
 	if err != nil {
 		return nil, err
 	}
@@ -392,7 +410,7 @@ func (svc *Service) PromoteSandbox(user *store.User, p PromoteParams) (*DeployRe
 	}
 
 	svc.buildAndStart(buildStartParams{
-		ID: deploy.ID, UserID: user.ID, UserName: user.Name,
+		ID: deploy.ID, UserID: deploy.UserID, UserName: user.Name,
 		CodeDir: codeDir, Subdomain: newSubdomain,
 		Memory: p.Memory, CPUs: p.CPUs, NetworkQuota: resolvedQuota,
 		LogPrefix: "promote", FW: fwInfo(fw), Port: fw.Port,

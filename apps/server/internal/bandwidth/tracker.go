@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/AmirSoleimani/openberth/apps/server/internal/proxy"
 	"github.com/AmirSoleimani/openberth/apps/server/internal/service"
 )
 
@@ -88,7 +89,7 @@ func (bt *Tracker) enforceExisting() {
 			bt.mu.Lock()
 			bt.blocked[deploy.Subdomain] = true
 			bt.mu.Unlock()
-			bt.svc.Proxy.BlockRouteNoReload(deploy.Subdomain)
+			bt.svc.Proxy.BlockRouteNoReload(deploy.Subdomain, service.AccessControlFromDeployment(deploy))
 			needReload = true
 			log.Printf("[bandwidth] Startup: blocking %s (used %d >= quota %d)", deploy.Subdomain, used, quotaBytes)
 		}
@@ -178,16 +179,14 @@ func (bt *Tracker) processLine(line []byte) {
 		host = host[:idx]
 	}
 
-	domain := bt.svc.Cfg.Domain
-	if host == domain || !strings.HasSuffix(host, "."+domain) {
+	subdomain, ok := bt.svc.Proxy.SubdomainFromHost(strings.ToLower(host))
+	if !ok {
 		return
 	}
 
 	if strings.HasPrefix(entry.Request.URI, "/_data/") || entry.Request.URI == "/_data" {
 		return
 	}
-
-	subdomain := strings.TrimSuffix(host, "."+domain)
 
 	bt.mu.Lock()
 	bt.accum[subdomain] += entry.Size
@@ -238,7 +237,7 @@ func (bt *Tracker) flush() {
 			bt.mu.Lock()
 			bt.blocked[subdomain] = true
 			bt.mu.Unlock()
-			bt.svc.Proxy.BlockRouteNoReload(subdomain)
+			bt.svc.Proxy.BlockRouteNoReload(subdomain, service.AccessControlFromDeployment(deploy))
 			needReload = true
 			log.Printf("[bandwidth] Quota exceeded for %s (used %d / limit %d), blocking", subdomain, used, quotaBytes)
 		}
@@ -338,7 +337,11 @@ func (bt *Tracker) RecheckQuota(deployID, subdomain, newQuota string) {
 		bt.blocked[subdomain] = true
 		bt.mu.Unlock()
 
-		bt.svc.Proxy.BlockRouteNoReload(subdomain)
+		var ac *proxy.AccessControl
+		if deploy, _ := bt.svc.Store.GetDeployment(deployID); deploy != nil {
+			ac = service.AccessControlFromDeployment(deploy)
+		}
+		bt.svc.Proxy.BlockRouteNoReload(subdomain, ac)
 		bt.svc.Proxy.Reload()
 		log.Printf("[bandwidth] Blocked %s (quota decreased, used %d >= limit %d)", subdomain, used, quotaBytes)
 	}

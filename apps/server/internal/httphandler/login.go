@@ -39,25 +39,60 @@ func isLocalRedirect(u string) bool {
 	return true
 }
 
-// isAllowedCallback returns true if the callback URL is safe for the CLI OAuth flow.
-// Allows localhost URLs only (http://localhost:* or http://127.0.0.1:*).
+// isAllowedCallback returns true if the callback URL is safe for the CLI
+// login flow: a plain-HTTP URL whose host really is the local machine
+// (localhost, 127.0.0.1 or ::1), as the CLI's local listener uses.
+//
+// The URL is parsed rather than prefix-matched: "http://localhost:1@evil.example/"
+// starts with "http://localhost:" but its host is evil.example (the
+// "localhost:1" part is userinfo), which used to send the one-time login
+// code — and through /api/login/exchange the user's API key — to an
+// attacker.
 func isAllowedCallback(u string) bool {
-	return strings.HasPrefix(u, "http://localhost:") || strings.HasPrefix(u, "http://localhost/") ||
-		strings.HasPrefix(u, "http://127.0.0.1:") || strings.HasPrefix(u, "http://127.0.0.1/")
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Scheme != "http" || parsed.User != nil || parsed.Opaque != "" {
+		return false
+	}
+	switch parsed.Hostname() {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
 }
 
 // redirectWithLoginCode generates a login code and redirects to the callback URL.
 // This consolidates the duplicated login-code generation pattern used by
-// SetupSubmit, LoginPage, LoginSubmit, and OIDCCallback.
+// SetupSubmit, LoginPage, LoginSubmit, and OIDCCallback. Callers must have
+// checked the callback with isAllowedCallback.
 func (h *Handlers) redirectWithLoginCode(w http.ResponseWriter, r *http.Request, userID, callback string) {
+	target, err := url.Parse(callback)
+	if err != nil || !isAllowedCallback(callback) {
+		http.Error(w, "Invalid callback", http.StatusBadRequest)
+		return
+	}
 	code := "lc_" + service.RandomHex(24)
 	expiresAt := time.Now().Add(5 * time.Minute).UTC().Format("2006-01-02 15:04:05")
 	h.svc.Store.CreateLoginCode(code, userID, callback, expiresAt)
-	sep := "?"
-	if strings.Contains(callback, "?") {
-		sep = "&"
+	q := target.Query()
+	q.Set("code", code)
+	target.RawQuery = q.Encode()
+	http.Redirect(w, r, target.String(), http.StatusFound)
+}
+
+// authFlowQuery encodes the redirect/callback pair carried through the
+// login, setup and SSO pages. Only one is passed on (redirect wins), as
+// before; values are query-escaped so they survive the round trip intact.
+func authFlowQuery(redirect, callback string) string {
+	v := url.Values{}
+	if redirect != "" {
+		v.Set("redirect", redirect)
+	} else if callback != "" {
+		v.Set("callback", callback)
 	}
-	http.Redirect(w, r, callback+sep+"code="+code, http.StatusFound)
+	if len(v) == 0 {
+		return ""
+	}
+	return "?" + v.Encode()
 }
 
 // ── Setup (one-time admin bootstrap) ─────────────────────────────
@@ -153,18 +188,24 @@ func (h *Handlers) LoginPage(w http.ResponseWriter, r *http.Request) {
 	// If no users exist, redirect to setup
 	count, _ := h.svc.Store.CountUsers()
 	if count == 0 {
-		target := "/setup"
+		v := url.Values{}
 		if cb := r.URL.Query().Get("callback"); cb != "" {
-			target += "?callback=" + cb
+			v.Set("callback", cb)
 		} else if rd := r.URL.Query().Get("redirect"); rd != "" {
-			target += "?redirect=" + rd
+			v.Set("redirect", rd)
+		}
+		target := "/setup"
+		if len(v) > 0 {
+			target += "?" + v.Encode()
 		}
 		http.Redirect(w, r, target, http.StatusFound)
 		return
 	}
 
-	// If already logged in, handle callback or redirect
-	user := h.Authenticate(r)
+	// If already logged in (browser session only — never an API key, so a
+	// CLI/MCP client that follows a redirect here cannot be made to mint a
+	// login code), handle callback or redirect.
+	user := h.SessionUser(r)
 	if user != nil {
 		if cb := r.URL.Query().Get("callback"); cb != "" && isAllowedCallback(cb) {
 			h.redirectWithLoginCode(w, r, user.ID, cb)
@@ -186,43 +227,30 @@ func (h *Handlers) LoginPage(w http.ResponseWriter, r *http.Request) {
 	issuer, _ := h.svc.Store.GetSetting("oidc.issuer")
 	showSSO := issuer != ""
 
+	// The SSO start link carries the query-escaped redirect/callback and is
+	// HTML-escaped wherever it lands in markup (it used to be pasted raw
+	// into href="…", a reflected XSS on the control plane).
+	ssoLink := "/auth/oidc/start" + authFlowQuery(redirect, callback)
+
 	// SSO-only mode: auto-redirect to OIDC provider (unless showing an error)
 	oidcMode, _ := h.svc.Store.GetSetting("oidc.mode")
 	if showSSO && oidcMode == "sso_only" && errorMsg == "" {
-		ssoLink := "/auth/oidc/start"
-		if redirect != "" {
-			ssoLink += "?redirect=" + redirect
-		} else if callback != "" {
-			ssoLink += "?callback=" + callback
-		}
 		http.Redirect(w, r, ssoLink, http.StatusFound)
 		return
 	}
 
 	// SSO-only mode with error: show error page with retry link
 	if showSSO && oidcMode == "sso_only" && errorMsg != "" {
-		ssoLink := "/auth/oidc/start"
-		if redirect != "" {
-			ssoLink += "?redirect=" + redirect
-		} else if callback != "" {
-			ssoLink += "?callback=" + callback
-		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprintf(w, ssoOnlyErrorPageHTML, html.EscapeString(errorMsg), ssoLink)
+		fmt.Fprintf(w, ssoOnlyErrorPageHTML, html.EscapeString(errorMsg), html.EscapeString(ssoLink))
 		return
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	ssoButton := ""
 	if showSSO {
-		ssoLink := "/auth/oidc/start"
-		if redirect != "" {
-			ssoLink += "?redirect=" + redirect
-		} else if callback != "" {
-			ssoLink += "?callback=" + callback
-		}
 		ssoButton = fmt.Sprintf(`<a href="%s" class="btn-outline">Login with SSO</a>
-    <div class="divider">or</div>`, ssoLink)
+    <div class="divider">or</div>`, html.EscapeString(ssoLink))
 	}
 
 	errorBlock := ""
@@ -296,14 +324,21 @@ func (h *Handlers) LoginSubmit(w http.ResponseWriter, r *http.Request) {
 }
 
 func loginRedirectWithError(w http.ResponseWriter, r *http.Request, redirect, callback, errMsg string) {
-	target := "/login?error=" + errMsg
+	http.Redirect(w, r, loginErrorURL(redirect, callback, errMsg), http.StatusFound)
+}
+
+// loginErrorURL builds /login?error=…[&redirect=…][&callback=…] with every
+// value query-escaped.
+func loginErrorURL(redirect, callback, errMsg string) string {
+	v := url.Values{}
+	v.Set("error", errMsg)
 	if redirect != "" {
-		target += "&redirect=" + redirect
+		v.Set("redirect", redirect)
 	}
 	if callback != "" {
-		target += "&callback=" + callback
+		v.Set("callback", callback)
 	}
-	http.Redirect(w, r, target, http.StatusFound)
+	return "/login?" + v.Encode()
 }
 
 // ── Logout ───────────────────────────────────────────────────────
@@ -324,13 +359,13 @@ func (h *Handlers) LoginExchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	lc, err := h.svc.Store.GetLoginCode(body.Code)
+	// Single use is enforced atomically: two concurrent exchanges of the
+	// same code cannot both succeed.
+	lc, err := h.svc.Store.ConsumeLoginCode(body.Code)
 	if err != nil || lc == nil {
 		jsonErr(w, 400, "Invalid or expired login code.")
 		return
 	}
-
-	h.svc.Store.MarkLoginCodeUsed(body.Code)
 
 	user, _ := h.svc.Store.GetUserByID(lc.UserID)
 	if user == nil {
@@ -388,6 +423,8 @@ func (h *Handlers) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, 500, "Failed to update password.")
 		return
 	}
+	// Sign out every other browser session; keep the one making the change.
+	h.svc.Store.DeleteUserSessionsExcept(user.ID, h.sessionToken(r))
 
 	jsonResp(w, 200, map[string]string{"message": "Password updated."})
 }

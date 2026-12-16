@@ -3,8 +3,6 @@ package service
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -108,17 +106,14 @@ var validPkgName = regexp.MustCompile(`^[a-zA-Z0-9@_./:=<>^~-]+$`)
 
 // detectProjectLang guesses the primary language of a project directory.
 func detectProjectLang(codeDir string) string {
-	if _, err := os.Stat(filepath.Join(codeDir, "go.mod")); err == nil {
+	if framework.ProjectFileExists(codeDir, "go.mod") {
 		return "go"
 	}
 	pythonMarkers := []string{"requirements.txt", "pyproject.toml", "Pipfile", "manage.py", "setup.py"}
 	for _, f := range pythonMarkers {
-		if _, err := os.Stat(filepath.Join(codeDir, f)); err == nil {
+		if framework.ProjectFileExists(codeDir, f) {
 			return "python"
 		}
-	}
-	if _, err := os.Stat(filepath.Join(codeDir, "package.json")); err == nil {
-		return "node"
 	}
 	return "node"
 }
@@ -135,13 +130,13 @@ func detectInstallCmd(codeDir string) string {
 	case "go":
 		return "cd /app && go mod download 2>&1"
 	case "python":
-		if _, err := os.Stat(filepath.Join(codeDir, "requirements.txt")); err == nil {
+		if framework.ProjectFileExists(codeDir, "requirements.txt") {
 			return "cd /app && /app/venv/bin/pip install -r requirements.txt 2>&1"
 		}
-		if _, err := os.Stat(filepath.Join(codeDir, "pyproject.toml")); err == nil {
+		if framework.ProjectFileExists(codeDir, "pyproject.toml") {
 			return "cd /app && /app/venv/bin/pip install . 2>&1"
 		}
-		if _, err := os.Stat(filepath.Join(codeDir, "Pipfile")); err == nil {
+		if framework.ProjectFileExists(codeDir, "Pipfile") {
 			return "cd /app && /app/venv/bin/pip install pipenv && /app/venv/bin/pipenv install 2>&1"
 		}
 		return "cd /app && /app/venv/bin/pip install -r requirements.txt 2>&1"

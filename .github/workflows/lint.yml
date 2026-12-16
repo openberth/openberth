@@ -19,7 +19,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version-file: ${{ matrix.module }}/go.mod
 
@@ -36,5 +36,7 @@ jobs:
 
       - uses: golangci/golangci-lint-action@v7
         with:
-          version: v2.10.0
+          # Must be built with a Go at least as new as the toolchain pinned in
+          # go.mod (go1.26.12); older binaries refuse to run.
+          version: v2.16.0
           working-directory: ${{ matrix.module }}

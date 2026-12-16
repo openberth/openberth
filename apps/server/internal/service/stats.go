@@ -35,7 +35,7 @@ type LiveStatsView struct {
 // StorageBreakdown sums the three on-disk consumers for a deployment.
 type StorageBreakdown struct {
 	SourceBytes      int64 `json:"sourceBytes"`      // DeploysDir/<id>
-	PersistBytes     int64 `json:"persistBytes"`     // PersistDir/<id> (includes /data + /_data store.db)
+	PersistBytes     int64 `json:"persistBytes"`     // PersistDir/<id> (/data) + DatastoreDir/<id> (/_data store.db)
 	BuildVolumeBytes int64 `json:"buildVolumeBytes"` // sc-ws-<id> volume mounted at /app
 	TotalBytes       int64 `json:"totalBytes"`
 }
@@ -191,6 +191,9 @@ func (svc *Service) resolveStorage(deployID string) (int64, int64) {
 	}
 	source := dirSize(filepath.Join(svc.Cfg.DeploysDir, deployID))
 	persist := dirSize(filepath.Join(svc.Cfg.PersistDir, deployID))
+	if svc.DataStore != nil {
+		persist += dirSize(svc.DataStore.StoreDir(deployID))
+	}
 	cache.put(deployID, source, persist)
 	return source, persist
 }

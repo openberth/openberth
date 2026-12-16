@@ -2,8 +2,6 @@ package framework
 
 import (
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -13,7 +11,7 @@ type GoProvider struct{}
 func (p *GoProvider) Language() string { return "go" }
 
 func (p *GoProvider) Detect(projectDir string) *FrameworkInfo {
-	if _, err := os.Stat(filepath.Join(projectDir, "go.mod")); err != nil {
+	if !projectFileExists(projectDir, "go.mod") {
 		return nil
 	}
 
@@ -158,7 +156,7 @@ func (p *GoProvider) StaticOnly() bool { return false }
 // -- helpers --
 
 func parseGoVersion(dir string) string {
-	data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	data, err := readProjectFile(dir, "go.mod")
 	if err != nil {
 		return DefaultGoVersion
 	}
@@ -172,7 +170,7 @@ func parseGoVersion(dir string) string {
 }
 
 func parseGoModuleName(dir string) string {
-	data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	data, err := readProjectFile(dir, "go.mod")
 	if err != nil {
 		return ""
 	}

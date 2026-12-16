@@ -2,10 +2,12 @@ package service
 
 import (
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/AmirSoleimani/openberth/apps/server/internal/safefs"
 	"github.com/AmirSoleimani/openberth/apps/server/internal/store"
 )
 
@@ -276,13 +278,19 @@ func (svc *Service) GetSource(user *store.User, id string) (*SourceResult, error
 		return nil, ErrNotFound("No source code available.")
 	}
 
+	const maxSourceFileBytes = 5 * 1024 * 1024
 	files := map[string]string{}
-	filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
+	// Sandbox code dirs are writable by the sandbox container, so the walk
+	// goes through os.Root: symlinks are only followed while they resolve to
+	// a regular file inside srcDir, and nothing outside srcDir is ever read.
+	safefs.Walk(srcDir, func(rel string, d fs.DirEntry, root *os.Root) error {
+		if strings.HasPrefix(rel, ".openberth") {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
 			return nil
 		}
-		rel, _ := filepath.Rel(srcDir, path)
-		if strings.HasPrefix(rel, ".openberth") {
+		if d.IsDir() || (!d.Type().IsRegular() && d.Type()&fs.ModeSymlink == 0) {
 			return nil
 		}
 
@@ -293,11 +301,16 @@ func (svc *Service) GetSource(user *store.User, id string) (*SourceResult, error
 			return nil
 		}
 
-		if info.Size() > 5*1024*1024 {
+		f, info, err := safefs.OpenRegular(root, rel)
+		if err != nil {
 			return nil
 		}
-		data, err := os.ReadFile(path)
-		if err != nil {
+		defer f.Close()
+		if info.Size() > maxSourceFileBytes {
+			return nil
+		}
+		data, err := io.ReadAll(io.LimitReader(f, maxSourceFileBytes+1))
+		if err != nil || len(data) > maxSourceFileBytes {
 			return nil
 		}
 		check := data

@@ -155,8 +155,7 @@ func (d *Driver) RestartRuntime(opts runtime.DeployOpts) (*runtime.Result, error
 func (d *Driver) runBuild(opts runtime.DeployOpts, volumeName string, oldVolume string) error {
 	p := framework.GetProvider(opts.Language)
 	buildScript := p.BuildScript(fwInfoFromOpts(opts))
-	buildScriptPath := filepath.Join(opts.CodeDir, ".openberth-build.sh")
-	if err := os.WriteFile(buildScriptPath, []byte(buildScript), 0755); err != nil {
+	if err := writeGeneratedScript(opts.CodeDir, ".openberth-build.sh", buildScript); err != nil {
 		return fmt.Errorf("write build script: %w", err)
 	}
 
@@ -231,8 +230,7 @@ func (d *Driver) startRuntime(opts runtime.DeployOpts, volumeName string, hostPo
 
 	p := framework.GetProvider(opts.Language)
 	runScript := p.RunScript(fwInfoFromOpts(opts))
-	runScriptPath := filepath.Join(opts.CodeDir, ".openberth-run.sh")
-	if err := os.WriteFile(runScriptPath, []byte(runScript), 0755); err != nil {
+	if err := writeGeneratedScript(opts.CodeDir, ".openberth-run.sh", runScript); err != nil {
 		return nil, fmt.Errorf("write run script: %w", err)
 	}
 

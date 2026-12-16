@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AmirSoleimani/openberth/apps/server/internal/safefs"
 	"github.com/AmirSoleimani/openberth/apps/server/internal/service"
 	"github.com/AmirSoleimani/openberth/apps/server/internal/store"
 )
@@ -501,28 +503,33 @@ func (h *Handlers) GetSource(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// sourceFileEntries walks srcDir and yields every regular file to visit,
-// with its path relative to srcDir. Skips the .openberth/* hidden tree so
-// internal artifacts don't end up in downloadable source archives.
-func sourceFileEntries(srcDir string, visit func(relPath, absPath string, info os.FileInfo) error) error {
-	return filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return nil
-		}
-		rel, _ := filepath.Rel(srcDir, path)
-		if rel == "." {
-			return nil
-		}
+// sourceFileEntries walks srcDir and yields every file to put in a source
+// archive, with its path relative to srcDir and an open handle. Skips the
+// .openberth/* hidden tree so internal artifacts don't end up in
+// downloadable source archives.
+//
+// Sandbox source dirs are writable by the sandbox container, so the walk
+// goes through os.Root: regular files are included, a symlink is included
+// (dereferenced) only when it resolves to a regular file inside srcDir, and
+// everything else — symlinks leaving srcDir, FIFOs, sockets, devices — is
+// skipped without ever opening anything outside srcDir.
+func sourceFileEntries(srcDir string, visit func(relPath string, f *os.File, info os.FileInfo) error) error {
+	return safefs.Walk(srcDir, func(rel string, d fs.DirEntry, root *os.Root) error {
 		if strings.HasPrefix(rel, ".openberth") {
-			if info.IsDir() {
-				return filepath.SkipDir
+			if d.IsDir() {
+				return fs.SkipDir
 			}
 			return nil
 		}
-		if info.IsDir() {
+		if d.IsDir() || (!d.Type().IsRegular() && d.Type()&fs.ModeSymlink == 0) {
 			return nil
 		}
-		return visit(rel, path, info)
+		f, info, err := safefs.OpenRegular(root, rel)
+		if err != nil {
+			return nil
+		}
+		defer f.Close()
+		return visit(rel, f, info)
 	})
 }
 
@@ -545,7 +552,7 @@ func writeSourceTarGz(w http.ResponseWriter, deploy *store.Deployment, srcDir st
 	tw := tar.NewWriter(gw)
 	defer tw.Close()
 
-	sourceFileEntries(srcDir, func(rel, abs string, info os.FileInfo) error {
+	sourceFileEntries(srcDir, func(rel string, f *os.File, info os.FileInfo) error {
 		hdr, err := tar.FileInfoHeader(info, "")
 		if err != nil {
 			return nil
@@ -554,13 +561,7 @@ func writeSourceTarGz(w http.ResponseWriter, deploy *store.Deployment, srcDir st
 		if err := tw.WriteHeader(hdr); err != nil {
 			return err
 		}
-		f, err := os.Open(abs)
-		if err != nil {
-			return nil
-		}
-		defer f.Close()
-		io.Copy(tw, f)
-		return nil
+		return safefs.CopyPadded(tw, f, hdr.Size)
 	})
 }
 
@@ -570,7 +571,7 @@ func writeSourceZip(w http.ResponseWriter, deploy *store.Deployment, srcDir stri
 	zw := zip.NewWriter(w)
 	defer zw.Close()
 
-	sourceFileEntries(srcDir, func(rel, abs string, info os.FileInfo) error {
+	sourceFileEntries(srcDir, func(rel string, f *os.File, info os.FileInfo) error {
 		hdr, err := zip.FileInfoHeader(info)
 		if err != nil {
 			return nil
@@ -582,13 +583,8 @@ func writeSourceZip(w http.ResponseWriter, deploy *store.Deployment, srcDir stri
 		if err != nil {
 			return err
 		}
-		f, err := os.Open(abs)
-		if err != nil {
-			return nil
-		}
-		defer f.Close()
-		io.Copy(fw, f)
-		return nil
+		_, err = io.Copy(fw, io.LimitReader(f, info.Size()))
+		return err
 	})
 }
 

@@ -60,7 +60,19 @@ func installGVisor(ctx *install.Ctx) error {
 		return nil
 	}
 
-	dl := `ARCH=$(uname -m) && URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}" && curl -fsSL "${URL}/runsc" -o /usr/local/bin/runsc && curl -fsSL "${URL}/containerd-shim-runsc-v1" -o /usr/local/bin/containerd-shim-runsc-v1 && chmod +x /usr/local/bin/runsc /usr/local/bin/containerd-shim-runsc-v1`
+	// gVisor ships a tarball (since 2026-07): runsc, the containerd shim and
+	// a gvisor-bin/ directory of sidecar binaries that must sit next to
+	// runsc. Following the upstream install instructions, download it into a
+	// private temp dir, verify it against the published SHA-512, and extract
+	// it into /usr/local/bin. (Releases no longer publish bare
+	// .../latest/<arch>/runsc binaries.)
+	dl := `set -e; ARCH=$(uname -m); URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}"; ` +
+		`T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; cd "$T"; ` +
+		`curl -fsSL "${URL}/gvisor.tar.bz2" -o gvisor.tar.bz2; ` +
+		`curl -fsSL "${URL}/gvisor.tar.bz2.sha512" -o gvisor.tar.bz2.sha512; ` +
+		`sha512sum -c gvisor.tar.bz2.sha512; ` +
+		`tar -xjf gvisor.tar.bz2 -C /usr/local/bin; ` +
+		`chmod 0755 /usr/local/bin/runsc /usr/local/bin/containerd-shim-runsc-v1`
 	if _, err := ctx.Cmd(dl); err != nil {
 		return fmt.Errorf("gvisor install: %w", err)
 	}

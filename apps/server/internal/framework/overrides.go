@@ -2,8 +2,6 @@ package framework
 
 import (
 	"encoding/json"
-	"os"
-	"path/filepath"
 )
 
 // BerthConfig holds the server-side override fields from .berth.json.
@@ -19,7 +17,7 @@ type BerthConfig struct {
 // ReadBerthConfig reads and parses .berth.json from codeDir.
 // Returns nil if the file doesn't exist or has no server-side override fields.
 func ReadBerthConfig(codeDir string) *BerthConfig {
-	data, err := os.ReadFile(filepath.Join(codeDir, ".berth.json"))
+	data, err := readProjectFile(codeDir, ".berth.json")
 	if err != nil {
 		return nil
 	}

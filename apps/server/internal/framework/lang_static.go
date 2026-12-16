@@ -1,16 +1,11 @@
 package framework
 
-import (
-	"os"
-	"path/filepath"
-)
-
 type StaticProvider struct{}
 
 func (p *StaticProvider) Language() string { return "static" }
 
 func (p *StaticProvider) Detect(projectDir string) *FrameworkInfo {
-	if _, err := os.Stat(filepath.Join(projectDir, "index.html")); err != nil {
+	if !projectFileExists(projectDir, "index.html") {
 		return nil
 	}
 	return &FrameworkInfo{

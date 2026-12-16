@@ -34,10 +34,18 @@ type SecretMeta struct {
 // user ID performing the creation; it is only written on INSERT and never
 // overwritten on UPDATE (so the original creator is preserved across rotations).
 func (s *Store) SetSecret(userID *string, scope, name, description, createdBy string, encDEK, dekNonce, ciphertext, valNonce []byte) error {
+	// Global secrets (user_id NULL) are unique through the partial index
+	// idx_secrets_global_name, not through UNIQUE(user_id, name) — NULLs
+	// never conflict there — so they need their own conflict target.
+	// Without it, updating an existing global failed with a UNIQUE error.
+	conflict := "ON CONFLICT(user_id, name) DO UPDATE SET"
+	if userID == nil {
+		conflict = "ON CONFLICT(name) WHERE user_id IS NULL DO UPDATE SET"
+	}
 	_, err := s.db.Exec(`
 		INSERT INTO secrets (user_id, scope, name, description, created_by, encrypted_dek, dek_nonce, ciphertext, value_nonce, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-		ON CONFLICT(user_id, name) DO UPDATE SET
+		`+conflict+`
 			description = excluded.description,
 			encrypted_dek = excluded.encrypted_dek,
 			dek_nonce = excluded.dek_nonce,
@@ -93,6 +101,12 @@ func (s *Store) CountGlobalsCreatedBy(userID string) (int, error) {
 	var count int
 	err := s.db.QueryRow("SELECT COUNT(*) FROM secrets WHERE user_id IS NULL AND created_by = ?", userID).Scan(&count)
 	return count, err
+}
+
+// SetGlobalSecretCreator records userID as the owner of a global secret.
+func (s *Store) SetGlobalSecretCreator(name, userID string) error {
+	_, err := s.db.Exec("UPDATE secrets SET created_by = ? WHERE user_id IS NULL AND name = ?", userID, name)
+	return err
 }
 
 // GetGlobalSecret returns the global secret with the given name, or nil if none.
@@ -203,9 +217,9 @@ func (s *Store) GetSecretsByNames(userID string, names []string) ([]Secret, erro
 	return secrets, nil
 }
 
-// GetDeploymentsUsingSecret finds all deployments whose secrets_json contains the given secret name.
+// GetDeploymentsUsingSecret finds all deployments whose secrets_json array
+// contains exactly the given secret name.
 func (s *Store) GetDeploymentsUsingSecret(secretName string) ([]Deployment, error) {
-	pattern := fmt.Sprintf(`%%"%s"%%`, secretName)
 	rows, err := s.db.Query(`
 		SELECT id, user_id, name, subdomain, framework, COALESCE(container_id,''), COALESCE(port,0),
 		       status, ttl_hours, COALESCE(env_json,'{}'), created_at, COALESCE(expires_at,''),
@@ -214,8 +228,11 @@ func (s *Store) GetDeploymentsUsingSecret(secretName string) ([]Deployment, erro
 		       COALESCE(network_quota,''), COALESCE(access_users,''), COALESCE(memory,''),
 		       COALESCE(cpus,''), COALESCE(locked,0), COALESCE(secrets_json,'[]')
 		FROM deployments
-		WHERE status != 'destroyed' AND secrets_json LIKE ?`,
-		pattern,
+		WHERE status != 'destroyed'
+		  AND CASE WHEN json_valid(secrets_json)
+		           THEN EXISTS (SELECT 1 FROM json_each(secrets_json) WHERE json_each.value = ?)
+		           ELSE 0 END`,
+		secretName,
 	)
 	if err != nil {
 		return nil, err

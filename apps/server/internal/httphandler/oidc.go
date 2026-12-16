@@ -2,6 +2,7 @@ package httphandler
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"net/http"
 	"strings"
@@ -10,7 +11,6 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/AmirSoleimani/openberth/apps/server/internal/service"
-	"github.com/AmirSoleimani/openberth/apps/server/internal/store"
 )
 
 type oidcConfig struct {
@@ -64,7 +64,7 @@ func (h *Handlers) OIDCStart(w http.ResponseWriter, r *http.Request) {
 
 	state := service.RandomHex(16)
 	http.SetCookie(w, &http.Cookie{
-		Name:     "oidc_state",
+		Name:     h.cookieName(legacyOIDCStateCookie, hostOIDCStateCookie),
 		Value:    state,
 		Path:     "/",
 		HttpOnly: true,
@@ -76,7 +76,7 @@ func (h *Handlers) OIDCStart(w http.ResponseWriter, r *http.Request) {
 	// Store redirect/callback params for after OIDC callback
 	params := r.URL.Query().Get("redirect") + "|" + r.URL.Query().Get("callback")
 	http.SetCookie(w, &http.Cookie{
-		Name:     "oidc_params",
+		Name:     h.cookieName(legacyOIDCParamsCookie, hostOIDCParamsCookie),
 		Value:    params,
 		Path:     "/",
 		HttpOnly: true,
@@ -98,14 +98,14 @@ func (h *Handlers) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify state
-	stateCookie, err := r.Cookie("oidc_state")
-	if err != nil || stateCookie.Value != r.URL.Query().Get("state") {
+	state, ok := firstCookie(r, hostOIDCStateCookie, legacyOIDCStateCookie)
+	if !ok || state == "" || state != r.URL.Query().Get("state") {
 		jsonErr(w, 400, "Invalid OIDC state.")
 		return
 	}
 
 	// Clear state cookie
-	http.SetCookie(w, &http.Cookie{Name: "oidc_state", Path: "/", MaxAge: -1})
+	h.expireOIDCCookies(w, false)
 
 	// Exchange code for tokens
 	ctx := context.Background()
@@ -131,9 +131,10 @@ func (h *Handlers) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 
 	// Extract claims
 	var claims struct {
-		Email    string `json:"email"`
-		Username string `json:"preferred_username"`
-		Name     string `json:"name"`
+		Email         string          `json:"email"`
+		EmailVerified json.RawMessage `json:"email_verified"`
+		Username      string          `json:"preferred_username"`
+		Name          string          `json:"name"`
 	}
 	if err := idToken.Claims(&claims); err != nil {
 		jsonErr(w, 500, "Failed to parse OIDC claims.")
@@ -141,19 +142,19 @@ func (h *Handlers) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Get redirect/callback params cookie (needed for error redirects)
-	paramsCookie, _ := r.Cookie("oidc_params")
+	params, _ := firstCookie(r, hostOIDCParamsCookie, legacyOIDCParamsCookie)
 
 	// Validate email domain restriction
 	allowedDomains, _ := h.svc.Store.GetSetting("oidc.allowed_domains")
 	if allowedDomains != "" {
 		email := claims.Email
 		if email == "" {
-			redirectToLoginWithError(w, r, paramsCookie, "Your account has no email address.")
+			h.redirectToLoginWithError(w, r, params, "Your account has no email address.")
 			return
 		}
 		parts := strings.SplitN(email, "@", 2)
 		if len(parts) != 2 {
-			redirectToLoginWithError(w, r, paramsCookie, "Invalid email format.")
+			h.redirectToLoginWithError(w, r, params, "Invalid email format.")
 			return
 		}
 		domain := strings.ToLower(parts[1])
@@ -166,7 +167,7 @@ func (h *Handlers) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		if !allowed {
 			log.Printf("[oidc] Rejected login from domain '%s' (user: %s)", domain, email)
-			redirectToLoginWithError(w, r, paramsCookie, "Your email domain is not allowed.")
+			h.redirectToLoginWithError(w, r, params, "Your email domain is not allowed.")
 			return
 		}
 	}
@@ -186,8 +187,20 @@ func (h *Handlers) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 		displayName = username
 	}
 
-	// Find or create user
-	user := h.findOrCreateOIDCUser(username, displayName)
+	// Find, link or create the account (see resolveOIDCUser).
+	user, refusal := h.resolveOIDCUser(oidcIdentity{
+		Issuer:      idToken.Issuer,
+		Subject:     idToken.Subject,
+		Username:    username,
+		DisplayName: displayName,
+		FromEmail:   claims.Email != "",
+		Unverified:  claimIsFalse(claims.EmailVerified),
+		Verified:    claimIsTrue(claims.EmailVerified),
+	})
+	if refusal != "" {
+		h.redirectToLoginWithError(w, r, params, refusal)
+		return
+	}
 	if user == nil {
 		jsonErr(w, 500, "Failed to create user account.")
 		return
@@ -198,17 +211,9 @@ func (h *Handlers) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[oidc] User '%s' logged in via SSO", username)
 
 	// Clear params cookie (already read above)
-	http.SetCookie(w, &http.Cookie{Name: "oidc_params", Path: "/", MaxAge: -1})
+	h.expireOIDCCookies(w, true)
 
-	redirect := ""
-	callback := ""
-	if paramsCookie != nil {
-		parts := strings.SplitN(paramsCookie.Value, "|", 2)
-		if len(parts) == 2 {
-			redirect = parts[0]
-			callback = parts[1]
-		}
-	}
+	redirect, callback := splitOIDCParams(params)
 
 	if callback != "" && isAllowedCallback(callback) {
 		h.redirectWithLoginCode(w, r, user.ID, callback)
@@ -222,45 +227,35 @@ func (h *Handlers) OIDCCallback(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/gallery/", http.StatusFound)
 }
 
-func redirectToLoginWithError(w http.ResponseWriter, r *http.Request, paramsCookie *http.Cookie, errMsg string) {
-	http.SetCookie(w, &http.Cookie{Name: "oidc_params", Path: "/", MaxAge: -1})
-	http.SetCookie(w, &http.Cookie{Name: "oidc_state", Path: "/", MaxAge: -1})
-	target := "/login?error=" + errMsg
-	if paramsCookie != nil {
-		parts := strings.SplitN(paramsCookie.Value, "|", 2)
-		if len(parts) == 2 {
-			if parts[0] != "" {
-				target += "&redirect=" + parts[0]
-			}
-			if parts[1] != "" {
-				target += "&callback=" + parts[1]
-			}
-		}
-	}
-	http.Redirect(w, r, target, http.StatusFound)
+func (h *Handlers) redirectToLoginWithError(w http.ResponseWriter, r *http.Request, params, errMsg string) {
+	h.expireOIDCCookies(w, true)
+	redirect, callback := splitOIDCParams(params)
+	http.Redirect(w, r, loginErrorURL(redirect, callback, errMsg), http.StatusFound)
 }
 
-func (h *Handlers) findOrCreateOIDCUser(username, displayName string) *store.User {
-	user, _ := h.svc.Store.GetUserByName(username)
-	if user != nil {
-		return user
+// splitOIDCParams decodes the "redirect|callback" value stored by OIDCStart.
+func splitOIDCParams(params string) (redirect, callback string) {
+	parts := strings.SplitN(params, "|", 2)
+	if len(parts) == 2 {
+		return parts[0], parts[1]
 	}
+	return "", ""
+}
 
-	newUser := &store.User{
-		ID:              "usr_" + service.RandomHex(8),
-		Name:            username,
-		APIKey:          service.NewAPIKey(),
-		Role:            "user",
-		MaxDeployments:  h.svc.Cfg.DefaultMaxDeploy,
-		DefaultTTLHours: h.svc.Cfg.DefaultTTLHours,
-		DisplayName:     displayName,
+// expireOIDCCookies clears the state cookie (and the params cookie when
+// withParams) under both the current and the legacy names.
+func (h *Handlers) expireOIDCCookies(w http.ResponseWriter, withParams bool) {
+	names := []string{legacyOIDCStateCookie}
+	if withParams {
+		names = append(names, legacyOIDCParamsCookie)
 	}
-
-	if err := h.svc.Store.CreateUser(newUser); err != nil {
-		log.Printf("[oidc] Failed to create user '%s': %v", username, err)
-		return nil
+	if !h.svc.Cfg.Insecure {
+		names = append(names, hostOIDCStateCookie)
+		if withParams {
+			names = append(names, hostOIDCParamsCookie)
+		}
 	}
-
-	log.Printf("[oidc] Auto-registered user '%s' via SSO", username)
-	return newUser
+	for _, n := range names {
+		expireCookie(w, n)
+	}
 }
